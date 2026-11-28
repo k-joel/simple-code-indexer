@@ -94,9 +94,9 @@ _Avoid_: root dirs, client folders
 
 **Harness-published workspace**:
 A workspace a harness plugin returns from its optional `resolve_workspace(cwd)` hook, normally
-selected by the stable `SIMPLE_CI_HARNESS=<NAME>` entry marker; an entry without the marker is still
-asked every resolver when the cwd is implausible. All client-specific discovery stays inside the
-plugin. _Avoid_: harness cwd, plugin workspace
+selected by the install-scoped `serve --harness <NAME>` entry argument; an entry without the
+argument still gets every resolver asked when the cwd is implausible. All client-specific
+discovery stays inside the plugin. _Avoid_: harness cwd, plugin workspace
 
 **File record**:
 The stored metadata for one indexed workspace file: path, language, size, content hash, mtime. The `language` value is a catalog language id, which is the tree-sitter grammar name.
@@ -188,9 +188,9 @@ _Avoid_: data directory, cache folder, `.index` (the retired name)
 
 **Config file**:
 The single global `~/.simple-ci/config.yaml` read at server startup (or the explicit
-`SIMPLE_CI_CONFIG` file; `none` disables discovery). Project-local
-`<workspace>/.simple-ci/config.yaml` files are legacy, migrated by the setup wizard and never
-read. Environment variables override individual file values. Records the vector-store
+`SIMPLE_CI_CONFIG` file; `none` disables discovery). A project-local
+`<workspace>/.simple-ci/config.yaml` is never read, and the wizard no longer imports one.
+Environment variables override individual file values. Records the vector-store
 backend, the embedding endpoint/model/dimension, the FAISS path or Qdrant URL, the sqlite-vec
 tuning values, the runtime mode, and any Docker services the server should start.
 _Avoid_: settings, preferences, env file

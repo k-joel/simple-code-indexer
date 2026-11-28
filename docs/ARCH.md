@@ -615,8 +615,9 @@ to `vector_id` with a guarded `ALTER TABLE ... RENAME COLUMN`.
 
 If the binding differs from what `meta` records, every `files` row and every
 `vector_labels` row is deleted, so the startup reconcile re-indexes and
-re-embeds the workspace. Vectors from another store are never migrated. A legacy
-database with Qdrant keys and no `vector_backend` is treated as Qdrant-bound.
+re-embeds the workspace. Vectors from another store are never migrated. A
+database with no `vector_backend` row is a different binding, so it is
+invalidated and re-embedded rather than assumed to belong to some backend.
 On a FAISS identity change the runtime also replaces `vectors.faiss` with an
 empty index immediately; otherwise the stale file could survive and collide with
 the restarted label sequence. sqlite-vec drops and recreates `vec_chunks` on
@@ -711,7 +712,7 @@ Global state (one per user):
   config.yaml                 # the only config file
   docker/docker-compose.yml   # generated managed-service compose
   docker/gpu_init.sh          # optional NVIDIA runtime bootstrap
-  model/                      # downloaded GGUF files
+  models/                     # downloaded GGUF files
   qdrant_storage/             # Qdrant data when that backend is managed
 ```
 
@@ -768,10 +769,9 @@ Per workspace (gitignore `.simple-ci/`):
     reader.log                 # sidecar readers (shared)
 ```
 
-There is deliberately no workspace `config.yaml`: project-local configs are
-legacy, migrated into the global file by the wizard, and never read by the
-server. The index and vector files stay per workspace; only configuration is
-global.
+There is deliberately no workspace `config.yaml`: a project-local config is never
+read by the server and the wizard no longer offers to import one. The index and
+vector files stay per workspace; only configuration is global.
 
 ---
 
@@ -783,7 +783,7 @@ Package: `src/simple_code_indexer/` (import `simple_code_indexer`).
 |---|---|
 | `__init__.py` | `main()` alias to the server entry point |
 | `config.py` | `Settings` resolution: YAML values, env overrides, derived identity helpers |
-| `configfile.py` | global config discovery/read/write, YAML validation, deep merge (migration/tests) |
+| `configfile.py` | global config discovery/read/write, YAML validation, deep merge (tests) |
 | `errors.py` | `IndexerError` hierarchy |
 | `models.py` | `FileRecord`, `Symbol`, `Chunk`, `SearchHit`, `VectorHit` |
 | `db.py` | SQLite schema/migrations, FTS queries, symbols, embedding state, vector labels, `meta` |
@@ -832,15 +832,15 @@ Precedence is **environment variable > global YAML value > default**. Discovery:
    (the test suite uses this). A missing explicit file logs a warning and yields
    no config.
 2. Otherwise `~/.simple-ci/config.yaml` when it exists.
-3. Never `<workspace>/.simple-ci/config.yaml`. The wizard merges a legacy local
-   file into the global one and deletes it.
+3. Never `<workspace>/.simple-ci/config.yaml`. A project-local config is not read
+   and is not imported by the wizard.
 
 `Settings.config_sources` therefore has 0 or 1 entries, and
 `get_status.config_files` reflects that.
 
 | YAML key | Environment | Default |
 |---|---|---|
-| `vector_store` | `SIMPLE_CI_VECTOR_STORE` | `sqlite-vec` (`qdrant` when a non-empty `qdrant:` section exists and no key is set) |
+| `vector_store` | `SIMPLE_CI_VECTOR_STORE` | `sqlite-vec` |
 | `qdrant.url` | `SIMPLE_CI_QDRANT_URL` | `http://localhost:6333` |
 | `qdrant.collection` | `SIMPLE_CI_QDRANT_COLLECTION` | derived per workspace |
 | `faiss.path` | `SIMPLE_CI_FAISS_PATH` | `<index dir>/vectors.faiss` |
@@ -902,7 +902,8 @@ Workspace resolution order (`config.resolve_workspace_root`, ADR-018, ADR-022):
    disables), gated on the client declaring `roots` and on the connection having
    a back-channel (the 2026-era protocol forbids server-initiated requests).
 4. **Harness-published workspace** — `harnesses.discover_workspace` asks the
-   plugin named by the entry's `SIMPLE_CI_HARNESS` env value. Today only
+   plugin named by the entry's `serve --harness <NAME>` argument (`SIMPLE_CI_HARNESS`
+   remains a debug-only fallback). Today only
    `commandcode` implements it (its `~/.commandcode/ide/*.json` window files,
    matched by live ancestry). When the cwd is implausible (home or an ancestor's
    install directory) an entry without the marker — installed before the marker
@@ -1298,8 +1299,7 @@ The setup wizard:
   skips the question, keeps the stored `sweep_seconds`, and prints the enabled
   interval in the "Global config:" block after `container:`, because the sweep is
   a global setting rather than a per-workspace one;
-- writes **one** global `~/.simple-ci/config.yaml`, merging a legacy local file
-  and deleting it;
+- writes **one** global `~/.simple-ci/config.yaml`;
 - installs the tool with `uv tool install`, editable when a checkout is detectable
   (the default) or as a built wheel with `--wheel`;
 - asks for a harness **scope** after the harness selection: `global` (default; the
@@ -1323,8 +1323,10 @@ they carry the install-scoped interpreter only — never `WORKSPACE_ROOT`,
 resolved at runtime (ADR-018). A project entry appends
 `--workspace <abs workspace>` and nothing else; that is the whole pin
 ([ADR-022](DECISIONS.md#adr-022-harness-entries-can-be-project-scoped-pinned-by-serve---workspace)).
-The only entry env the wizard may write for a resolver harness is the
-stable `SIMPLE_CI_HARNESS=<NAME>` marker. Because the server resolves the
+The only entry marker the wizard writes for a resolver harness is the
+install-scoped `serve --harness <NAME>` argument; an entry carries no `env` block
+(ADR-024), and `SIMPLE_CI_HARNESS` is read only as a debug fallback. Because the
+server resolves the
 workspace after the MCP handshake (roots first), the harness cwd is one source
 among five, not the definition.
 

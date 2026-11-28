@@ -281,6 +281,10 @@ Two independent sources load into a session:
 launcher is always the tool environment — `run_server.py`, the `%APPDATA%\simple-code-indexer`
 copy and `SIMPLE_CI_GIT_PULL` were deleted by ADR-019.)
 
+The entry carries **arguments**, never an `env` block (ADR-024). A resolver-owning client adds
+`serve --harness <NAME>` to the argv above; `SIMPLE_CI_HARNESS` is only a debug fallback and must
+not be written into a generated entry.
+
 Behaviour that matters in practice (verified against 2.2.5 and this repo's server):
 
 - **On 2.2.5 the session-supplied `mcpServers` did not load (measured 2026-11-21).** With the

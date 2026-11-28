@@ -27,9 +27,9 @@ Contract (plain module globals):
 A plugin that implements ``resolve_workspace`` gets ``serve --harness <NAME>``
 appended to its entry by the wizard (``harness_flag``), so the server asks that
 plugin — and only that plugin — for the workspace. The value is install-scoped
-(the same for every project), never a path. ``SIMPLE_CI_HARNESS`` is still read
-as a debug/pre-marker fallback; the flag wins. Entries written before either
-existed are still served: when the cwd is not a plausible project the server
+(the same for every project), never a path. ``SIMPLE_CI_HARNESS`` is read only as a
+permanent debug/pre-marker fallback; the flag always wins. Entries written before
+either existed are still served: when the cwd is not a plausible project the server
 asks every resolver instead (see ``discover_workspace``).
 
 Search order (later wins): builtin package → ``<repo>/harnesses`` →
@@ -101,15 +101,14 @@ class Scope:
 
     GLOBAL = "global"
     PROJECT = "project"
-    LOCAL_ALIAS = "local"
-    """The pre-ADR-022 name for `PROJECT`; still accepted by `candidates`."""
 
 
 RUNTIME_ENV = "SIMPLE_CI_HARNESS"
-"""Reserved entry env key naming the plugin that launched this session.
+"""Debug fallback naming the plugin that launched this session.
 
-Install-scoped, not per-project: the server uses it to pick the one plugin
-allowed to publish a workspace at runtime (ADR-018)."""
+Nothing writes it into an entry any more: the marker is the ``--harness <NAME>``
+argument (ADR-024), and the flag wins over this. It stays readable so a
+hand-written entry keeps resolving (ADR-018)."""
 
 WORKSPACE_FLAG = "--workspace"
 """Explicit workspace pin for project-scope entries (ADR-022).
@@ -223,11 +222,7 @@ class HarnessSpec:
     def candidates(
         self, scope: str, workspace: Path, home: Path | None = None
     ) -> list[Path]:
-        """Config paths to try for "global" or "project" scope (may not exist).
-
-        `"local"` is the pre-ADR-022 spelling of `"project"` and is still
-        accepted, so existing calls and user plugins keep working.
-        """
+        """Config paths to try for `global` or `project` scope (may not exist)."""
         global_scope = scope == Scope.GLOBAL
         raw = self.global_configs if global_scope else self.local_configs
         paths: list[Path] = []
@@ -335,13 +330,13 @@ def discover_workspace(
 
     The entry names its plugin through ``--harness <NAME>`` (``HARNESS_FLAG``);
     only that plugin is asked, and only it can answer (ADR-018). ``name`` is the
-    parsed argument; when it is absent, ``SIMPLE_CI_HARNESS`` is still honoured
-    so a hand-written or pre-ADR-024 entry keeps resolving. ``require_marker=False``
-    asks every plugin that declares a resolver (the marked one first): an entry
-    installed before either marker existed then keeps working after a package
-    update, with no setup re-run. Fail-soft: an unknown plugin, a resolver that
-    raises, or a result that is not an existing directory all fall through to
-    the caller's next workspace source.
+    parsed argument; when it is absent, the debug-only ``SIMPLE_CI_HARNESS`` is
+    still honoured so a hand-written or pre-ADR-024 entry keeps resolving.
+    ``require_marker=False`` asks every plugin that declares a resolver (the
+    marked one first): an entry installed before either marker existed then keeps
+    working after a package update, with no setup re-run. Fail-soft: an unknown
+    plugin, a resolver that raises, or a result that is not an existing directory
+    all fall through to the caller's next workspace source.
     """
     name = name or os.environ.get(RUNTIME_ENV)
     if require_marker and not name:

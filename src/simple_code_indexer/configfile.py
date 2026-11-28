@@ -1,8 +1,7 @@
 """Global `config.yaml` discovery and parsing.
 
-There is exactly one config file: `~/.simple-ci/config.yaml`. Project-local
-`<workspace>/.simple-ci/config.yaml` files are legacy — the wizard migrates them
-into the global file and the server never reads them. Individual settings are
+There is exactly one config file: `~/.simple-ci/config.yaml`. A project-local
+`<workspace>/.simple-ci/config.yaml` is never read. Individual settings are
 still overridable by their own environment variables in `config.py`.
 
 `SIMPLE_CI_CONFIG` replaces discovery entirely with one explicit file (`none`/
@@ -67,11 +66,6 @@ def load_layered_config(paths: Iterable[Path]) -> dict[str, Any]:
     for path in paths:
         merged = _deep_merge(merged, load_config(path))
     return merged
-
-
-def merge_configs(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
-    """Public wrapper used when migrating a legacy local config."""
-    return _deep_merge(base, overlay)
 
 
 def _deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:

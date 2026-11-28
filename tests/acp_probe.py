@@ -53,6 +53,7 @@ from typing import Any
 from simple_code_indexer.harnesses import (
     WORKSPACE_FLAG,
     HarnessSpec,
+    Scope,
     _json,
     _yaml,
     entry_argv,
@@ -183,8 +184,8 @@ def _configured_entry(
 ) -> tuple[Path | None, dict[str, Any] | None]:
     """First config file that already declares this server, global scope first."""
     candidates = [
-        *spec.candidates("global", workspace, home),
-        *spec.candidates("local", workspace, home),
+        *spec.candidates(Scope.GLOBAL, workspace, home),
+        *spec.candidates(Scope.PROJECT, workspace, home),
     ]
     for path in candidates:
         if path.is_file():

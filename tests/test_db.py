@@ -299,17 +299,17 @@ def test_index_identity_defaults_to_faiss_on_a_fresh_db(tmp_path: Path) -> None:
         assert db.get_meta(conn, "faiss_dim") == FAISS_IDENTITY[1]
 
 
-def test_legacy_qdrant_db_survives_the_upgrade(tmp_path: Path) -> None:
-    # A DB written before `vector_backend` existed has only the Qdrant keys;
-    # treating it as unknown would wipe an existing install on every restart.
+def test_a_db_without_vector_backend_is_invalidated(tmp_path: Path) -> None:
+    # `vector_backend` is the binding. A DB that has rows but no such row cannot
+    # be shown to hold vectors for the requested store, so it is rebuilt.
     with db.connect(db_path=tmp_path / "index.db") as conn:
         db.ensure_schema(conn)
         db.set_meta(conn, "qdrant_url", "http://localhost:6333")
         db.set_meta(conn, "qdrant_collection", COLLECTION_A)
         _seed_rows(conn)
 
-        assert _bind(conn, COLLECTION_A) is False
-        assert db.stats(conn) == {"files": 1, "symbols": 0, "chunks": 1}
+        assert _bind(conn, COLLECTION_A) is True
+        assert db.stats(conn) == {"files": 0, "symbols": 0, "chunks": 0}
         assert db.get_meta(conn, "vector_backend") == "qdrant"
 
 
@@ -327,7 +327,7 @@ def test_switching_a_legacy_qdrant_db_to_faiss_invalidates_it(
         assert db.stats(conn) == {"files": 0, "symbols": 0, "chunks": 0}
         assert db.vector_label_rows(conn, "src/foo.cpp") == []
         assert db.get_meta(conn, "vector_backend") == "faiss"
-        # The legacy Qdrant keys stay as they were.
+        # Stale Qdrant keys are ignored: `vector_backend` alone decides.
         assert db.get_meta(conn, "qdrant_collection") == COLLECTION_A
 
 

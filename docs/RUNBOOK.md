@@ -166,23 +166,23 @@ Runs lint, type checking, and tests. It does not format files, stage changes, or
 
    Expect `0 errors, 0 warnings, 0 informations`.
 
-3. Run the test suite with a writable base directory:
+3. Run the test suite with a writable base directory **outside this checkout**:
 
    ```
-   uv run pytest -p no:cacheprovider --basetemp "artifacts\pytest-$PID" -q
+   uv run pytest -p no:cacheprovider --basetemp "$env:TEMP\sci-pytest-$PID" -q
    ```
 
-   Expect exit code 0 with no failed tests. Compare failures rather than test counts, which change as tests are added.
+   Expect exit code 0 with no failed tests. Compare failures rather than test counts, which change as tests are added. Keep the base directory outside the repository: a `tmp_path` inside this checkout inherits its `.git`, so a test that asks "is this a git repository?" sees the checkout instead of an empty directory. On POSIX use `--basetemp "${TMPDIR:-/tmp}/sci-pytest-$$"`.
 
 4. To run one test while iterating, use:
 
    ```
-   uv run pytest tests/test_smoke.py::test_main_imports -p no:cacheprovider --basetemp "artifacts\pytest-$PID-single" -q
+   uv run pytest tests/test_smoke.py::test_main_imports -p no:cacheprovider --basetemp "$env:TEMP\sci-pytest-$PID-single" -q
    ```
 
 **Troubleshooting**
 
-- **Pytest cannot write its temporary or cache directory**: keep `-p no:cacheprovider` and replace the `--basetemp` value with a writable directory.
+- **Pytest cannot write its temporary or cache directory**: keep `-p no:cacheprovider` and replace the `--basetemp` value with a writable directory outside the checkout.
 - **Many tests fail with `tree_sitter_language_pack.DownloadError: Could not determine a cache directory`**: the pack could not find (or create) the profile's cache root. The autouse fixture in `tests/conftest.py` always sets `TREE_SITTER_LANGUAGE_PACK_CACHE_DIR`, so this means the override was cleared — an outer test or harness that deletes `TREE_SITTER_LANGUAGE_PACK_CACHE_DIR` from the environment will bring it back. To prove the clean-runner path locally, point `LOCALAPPDATA` at a nonexistent directory (so no developer cache is found) and re-run.
 
 ## RUN-003 (OPERATOR): Verify a live MCP session with the stdio probes
@@ -223,7 +223,7 @@ Tests the MCP stdio contract and index-on-save behavior without a harness. Run i
 - **`PROBE FAIL: ... not indexed within 5 s of save`**: check `.gitignore` and `IGNORE_DIRS`, then search `writer.log` for a full-queue warning. Lexical indexing does not require the embedding endpoint.
 - **Semantic search returns hits with `ready: false`**: vectors are still being written. Wait for `pending_embeddings` to reach 0.
 - **`another simple-code-indexer already owns …index.db`**: only possible in `mode: embedded` (or when a legacy embedded writer holds the lease). In the default sidecar mode a second session is a read-only reader. Fix: leave the second session running in sidecar mode; use `mode: embedded` only for single-session diagnosis.
-- **`get_status` reports the editor installation directory as the workspace**: the client spawns stdio children without a `cwd` (ISS-014). Check `workspace_source`: `roots` or `harness:<name>` should replace `cwd`. An entry without the `SIMPLE_CI_HARNESS` marker still gets `harness:<name>` (every resolver is asked when the cwd is an editor install), so a persistent `cwd` there means the plugin's discovery found no live window — check `~/.commandcode/ide/*.json` contains this window's extension-host pid. `load_settings` now refuses such a cwd with a `ConfigError` instead of building an empty index; re-run `simple-code-indexer setup --harnesses <name>` for the marker fast path, or set `WORKSPACE_ROOT` for a one-off diagnosis (remove it afterwards).
+- **`get_status` reports the editor installation directory as the workspace**: the client spawns stdio children without a `cwd` (ISS-014). Check `workspace_source`: `roots` or `harness:<name>` should replace `cwd`. An entry without the `--harness` argument still gets `harness:<name>` (every resolver is asked when the cwd is an editor install), so a persistent `cwd` there means the plugin's discovery found no live window — check `~/.commandcode/ide/*.json` contains this window's extension-host pid. `load_settings` now refuses such a cwd with a `ConfigError` instead of building an empty index; re-run `simple-code-indexer setup --harnesses <name>` for the marker fast path, or set `WORKSPACE_ROOT` for a one-off diagnosis (remove it afterwards).
 - **`config_file: null` in `get_status`**: `~/.simple-ci/config.yaml` does not exist, and project-local configs are ignored. Fix: run `simple-code-indexer setup` or create the global file.
 
 ## RUN-004 (DESTRUCTIVE): Rebuild a workspace index from scratch

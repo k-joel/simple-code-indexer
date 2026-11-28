@@ -424,31 +424,17 @@ def _config(tmp_path: Path, monkeypatch, text: str) -> None:
     monkeypatch.setenv("SIMPLE_CI_WORKSPACE_ROOT", str(tmp_path))
 
 
-def test_a_legacy_qdrant_section_selects_qdrant(tmp_path: Path, monkeypatch) -> None:
+def test_a_qdrant_section_does_not_select_the_backend(
+    tmp_path: Path, monkeypatch
+) -> None:
     _config(
         tmp_path,
         monkeypatch,
         "embedding:\n  dim: 8\nqdrant:\n  url: http://localhost:6333\n",
     )
     settings = load_settings()
-    assert settings.vector_store == "qdrant"
+    assert settings.vector_store == "sqlite-vec"
     assert settings.qdrant_url == "http://localhost:6333"
-
-
-def test_an_empty_qdrant_section_is_not_legacy(tmp_path: Path, monkeypatch) -> None:
-    _config(tmp_path, monkeypatch, "qdrant:\n  {}\n")
-    assert load_settings().vector_store == "sqlite-vec"
-
-
-def test_explicit_faiss_beats_the_legacy_qdrant_section(
-    tmp_path: Path, monkeypatch
-) -> None:
-    _config(
-        tmp_path,
-        monkeypatch,
-        "vector_store: faiss\nqdrant:\n  url: http://localhost:6333\n",
-    )
-    assert load_settings().vector_store == "faiss"
 
 
 def test_vector_store_env_overrides_the_file(tmp_path: Path, monkeypatch) -> None:

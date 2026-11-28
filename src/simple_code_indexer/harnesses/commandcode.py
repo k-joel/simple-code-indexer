@@ -55,7 +55,7 @@ def cli_add(
     """`cmdc mcp add-json`, so the CLI writes our canonical entry verbatim.
 
     `add-json` takes the whole entry, which keeps `transport`, `enabled` and
-    the `SIMPLE_CI_HARNESS` marker intact — the flag-style `add` cannot express
+    the `--harness` argument intact — the flag-style `add` cannot express
     them. `--scope user` is the global file, `--scope project` is `.mcp.json`;
     Command Code's `local` scope is a home-directory file and is not used.
     """

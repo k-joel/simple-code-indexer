@@ -470,25 +470,16 @@ def ensure_index_identity(
     database, so the binding deliberately ignores the file path. Rows indexed
     against another store have no vectors where the next write lands, and the
     hash/mtime short circuits would never re-embed them, so they must go. A DB
-    written before `vector_backend` existed was Qdrant-bound when the Qdrant keys
-    are present, so an existing Qdrant install survives the upgrade.
+    with no `vector_backend` row is treated as a different binding, so it is
+    invalidated rather than assumed to belong to some backend.
     Returns True when the index was invalidated — an earlier binding existed,
     or rows were present.
     """
     keys = _IDENTITY_KEYS[backend]
     requested = (str(identity[0]), str(identity[1]))
     stored_backend = get_meta(conn, _BACKEND_KEY)
-    if stored_backend is None:
-        qdrant_stored = (
-            get_meta(conn, _QDRANT_URL_KEY),
-            get_meta(conn, _COLLECTION_KEY),
-        )
-        if qdrant_stored != (None, None):
-            stored_backend = "qdrant"
     stored = (get_meta(conn, keys[0]), get_meta(conn, keys[1]))
     if stored_backend == backend and stored == requested:
-        # Backfill the explicit binding for a legacy Qdrant DB.
-        set_meta(conn, _BACKEND_KEY, backend)
         logger.debug("index identity unchanged (%s %s)", backend, requested)
         return False
     has_rows = conn.execute("SELECT EXISTS(SELECT 1 FROM files)").fetchone()

@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 HOME_DIRNAME = ".simple-ci"
 GLOBAL_DOCKER_DIRNAME = "docker"
-GLOBAL_MODEL_DIRNAME = "model"
+GLOBAL_MODEL_DIRNAME = "models"
 COMPOSE_FILENAME = "docker-compose.yml"
 COMPOSE_TEMPLATE = "docker-compose.yml"
 GPU_SCRIPT_FILENAME = "gpu_init.sh"

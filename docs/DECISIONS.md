@@ -291,7 +291,7 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
   quality.
 - **Decision:** Compose is rendered from the packaged template
   `setup_wizard/templates/docker-compose.yml` (env-var style `LLAMA_ARG_*`, model mount
-  `../model:/models:ro`), picking the llama.cpp image for the host GPU: NVIDIA → `server-cuda`, AMD →
+  `../models:/models:ro`), picking the llama.cpp image for the host GPU: NVIDIA → `server-cuda`, AMD →
   `server-rocm`, Intel → `server-intel`, otherwise `server`. `LLAMA_ARG_ALIAS` pins the OpenAI `model` id
   to the catalog's `api_model`. Per-model query/document prompts come from
   `model_prompts.defaults_for_model` and are written to `embedding.query_prefix` / `document_prefix`.
@@ -301,7 +301,7 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
   runtime init falls back to the CPU image rather than leaving a container that cannot start. An explicit
   config prompt wins and an empty string disables that side; `embed_texts` stays raw for probes.
   `embed_fingerprint` hashes the **document** prefix only, so changing chunk formatting re-embeds while
-  changing just the query instruction does not. Models live in `~/.simple-ci/model/`; AMD/Intel
+  changing just the query instruction does not. Models live in `~/.simple-ci/models/`; AMD/Intel
   passthrough on WSL2 is best-effort, with `--gpu cpu` as the escape hatch.
 
 ## ADR-011: Global-only config, one machine-wide settings file
@@ -710,8 +710,9 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
      `entry()` receives an empty `env`, so a written entry has no `env` block; `entries.verify`
      reports one that does, whichever key the client uses (`env`, `environment`, `envs`).
   2. **`--harness <NAME>` replaces the `SIMPLE_CI_HARNESS` entry key.** It names the plugin allowed
-     to publish a session's workspace (ADR-018). The variable is still *read* as a debug and
-     pre-ADR-024 fallback — the flag wins — so an older entry keeps resolving.
+     to publish a session's workspace (ADR-018). The variable is deliberately kept as a **permanent**
+     debug surface (not a migration to retire): `--harness` always wins, and the variable only keeps
+     a hand-written or pre-ADR-024 entry resolving. No wizard path writes it.
   3. **Every variable of ours is prefixed `SIMPLE_CI_`, and only that spelling is read.**
      `simple_code_indexer/env.py` is the only seam (`env.get("LOG_LEVEL")` reads
      `SIMPLE_CI_LOG_LEVEL`), imports nothing from the package, and is shared by `config`,
@@ -726,7 +727,8 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
   copied between clients. The flag parser stays hand-rolled and tolerant (`cli._flag_arg`, last
   occurrence wins), because `serve` must still ignore unknown arguments — stdout is the MCP
   transport. Env vars remain the fast path for a one-off debug session and for tests, and stay
-  documented as such. A new knob must ship a flag (or be `config.yaml`-only); a knob that exists
+  documented as such; `SIMPLE_CI_HARNESS` is the one entry env key still read, debug-only and
+  always outranked by `--harness`. A new knob must ship a flag (or be `config.yaml`-only); a knob that exists
   only as an env var is a review failure. `status` deliberately has no `--harness`/`--index-db`
   flags: it is a terminal command and `parse_known_args` ignores them.
 

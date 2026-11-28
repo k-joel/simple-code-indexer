@@ -16,6 +16,6 @@ ${GPU_LAYERS}      - LLAMA_ARG_EMBEDDINGS=true
     ports:
       - "127.0.0.1:${PORT}:8080"
     volumes:
-      - ../model:/models:ro
+      - ../models:/models:ro
     restart: unless-stopped
 ${GPU_BLOCK}

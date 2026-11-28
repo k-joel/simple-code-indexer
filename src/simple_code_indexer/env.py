@@ -37,9 +37,3 @@ def get(plain: str) -> str | None:
     is applied here, and already-prefixed names pass through unchanged.
     """
     return os.environ.get(name(plain))
-
-
-def flag_default(plain: str, default: str) -> str:
-    """`get` with a string default, for the on/off toggles."""
-    value = get(plain)
-    return default if value is None else value

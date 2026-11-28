@@ -40,6 +40,7 @@ Everything here descends from [ADR-019](../docs/DECISIONS.md#adr-019-pypi-distri
 | Environment root | `uv tool dir` + `simple-code-indexer` (`%APPDATA%\uv\tools\...`, `~/Library/Application Support/uv/tools/...`, `$XDG_DATA_HOME/uv/tools/...`) |
 | Interpreter | `<tool-env>\Scripts\pythonw.exe` (Windows, windowless) / `<tool-env>/bin/python` (POSIX) |
 | Entry argv | `<interpreter> -m simple_code_indexer serve` |
+| Entry marker | `serve --harness <NAME>` for a resolver-owning client (Command Code); no `env`/`environment`/`envs` block at all — `SIMPLE_CI_HARNESS` is a debug-only fallback (ADR-024) |
 | Editable (default from a checkout) | `uv tool install --editable <checkout>` — a `.pth` links the working tree |
 | Wheel | `simple-code-indexer install --wheel` — a built snapshot in the same environment |
 | Ground truth for the flavour | `<tool-env>/uv-receipt.toml` (`editable = …` vs `directory = …`) |
@@ -315,7 +316,8 @@ that is a logging gap: add the missing log line before writing the handoff.
 ### 4.7 Record the installed entry
 
 Paste the entry JSON verbatim into the handoff and the final report. Note the exact path, the
-command, the `SIMPLE_CI_HARNESS` marker, and whether the environment is editable or wheel.
+command, the `--harness <NAME>` argument when the client has one, and whether the environment is
+editable or wheel.
 
 ---
 

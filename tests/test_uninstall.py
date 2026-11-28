@@ -110,8 +110,8 @@ def _prepare(tmp_path: Path) -> tuple[Path, Path, Path]:
     (global_dir / "docker").mkdir(parents=True)
     compose = global_dir / "docker" / "docker-compose.yml"
     compose.write_text("name: simple-ci\n", encoding="utf-8")
-    (global_dir / "model").mkdir()
-    (global_dir / "model" / "x.gguf").write_bytes(b"gguf")
+    (global_dir / "models").mkdir()
+    (global_dir / "models" / "x.gguf").write_bytes(b"gguf")
     _write_config(
         global_dir / "config.yaml",
         harnesses=[{"name": "cursor", "config": str(target)}],
@@ -219,7 +219,7 @@ def test_keep_models_leaves_the_cache_and_the_global_directory(
     code = _uninstaller(home, tmp_path, assume_yes=True, keep_models=True).run()
 
     assert code == 0
-    assert (home / ".simple-ci" / "model" / "x.gguf").is_file()
+    assert (home / ".simple-ci" / "models" / "x.gguf").is_file()
     assert not (home / ".simple-ci" / "config.yaml").exists()
     assert not (home / ".simple-ci" / "docker").exists()
 
@@ -235,7 +235,7 @@ def test_dry_run_deletes_nothing_and_runs_no_commands(tmp_path: Path) -> None:
     assert code == 0
     assert (home / ".simple-ci" / "config.yaml").is_file()
     assert (home / ".simple-ci" / "docker" / "docker-compose.yml").is_file()
-    assert (home / ".simple-ci" / "model" / "x.gguf").is_file()
+    assert (home / ".simple-ci" / "models" / "x.gguf").is_file()
     assert target.is_file()
     # `uv tool dir` is a read-only probe; nothing may actually change state.
     assert all(call[1:3] == ["tool", "dir"] for call in runner.calls)

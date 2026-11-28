@@ -10,6 +10,7 @@ import yaml
 
 from simple_code_indexer import harnesses as harnesses_pkg
 from simple_code_indexer.harnesses import (
+    Scope,
     _json,
     _toml,
     _yaml,
@@ -869,13 +870,15 @@ def test_default_user_dirs_accept_an_explicit_workspace(tmp_path: Path) -> None:
     )
 
 
-def test_candidates_expand_global_and_local_scopes(tmp_path: Path) -> None:
+def test_candidates_expand_global_and_project_scopes(tmp_path: Path) -> None:
     codex = _spec("codex")
 
-    assert codex.candidates("global", tmp_path) == [
+    assert codex.candidates(Scope.GLOBAL, tmp_path) == [
         Path("~/.codex/config.toml").expanduser()
     ]
-    assert codex.candidates("local", tmp_path) == [tmp_path / ".codex" / "config.toml"]
+    assert codex.candidates(Scope.PROJECT, tmp_path) == [
+        tmp_path / ".codex" / "config.toml"
+    ]
 
 
 def test_candidates_use_the_supplied_home(tmp_path: Path) -> None:

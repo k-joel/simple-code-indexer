@@ -10,7 +10,6 @@ installed copy under the per-user app directory is what harnesses launch.
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -22,6 +21,7 @@ from simple_code_indexer import (
     model_prompts,
     sqlite_vec_store,
 )
+from simple_code_indexer.config import VECTOR_STORES
 from simple_code_indexer.errors import ConfigError
 from simple_code_indexer.harnesses import (
     HarnessSpec,
@@ -220,8 +220,6 @@ class Wizard:
             self._banner()
             self._load_install_record()
             self._step_docker()
-            self._step_migrate_global_assets()
-            self._step_migrate_local_config()
             reused = self._step_existing_config()
             if reused is None:
                 embedding = self._step_embedding()
@@ -387,57 +385,6 @@ class Wizard:
         if not self._docker_checked:
             self.prompts.say("Docker is unavailable; skipping Docker-backed options.")
         return self._docker_checked
-
-    def _step_migrate_global_assets(self) -> None:
-        """Rename the pre-0.1 `~/.simple-ci/models` directory when found."""
-        legacy = provision.global_dir(self.home) / "models"
-        target = provision.model_dir(self.home)
-        if not legacy.is_dir() or target.exists():
-            return
-        if not self._ask_yes_no(f"Found {legacy}. Move it to {target}?", default=True):
-            return
-        if self.dry_run:
-            self.prompts.say(f"Would move {legacy} to {target}")
-            return
-        target.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(legacy, target)
-        self.prompts.say(f"Moved the models to {target}")
-
-    def _step_migrate_local_config(self) -> None:
-        if self.config_path is not None:
-            return
-        local = self.cwd / configfile.LOCAL_DIRNAME / configfile.CONFIG_FILENAME
-        if not local.is_file():
-            return
-        self.prompts.say(f"Found a legacy project config: {local}")
-        if not self._ask_yes_no(
-            "Move it into the global config and remove the local file?", default=True
-        ):
-            self.prompts.say(
-                "Leaving it in place; the server ignores project-local configs now."
-            )
-            return
-        try:
-            local_raw = configfile.load_config(local)
-        except ConfigError as exc:
-            self.prompts.say(f"Could not read {local}: {exc}")
-            return
-        global_path = self._global_config_path()
-        global_raw: dict[str, Any] = {}
-        if global_path.is_file():
-            try:
-                global_raw = configfile.load_config(global_path)
-            except ConfigError:
-                global_raw = {}
-        merged = configfile.merge_configs(global_raw, local_raw)
-        if self.dry_run:
-            self.prompts.say(
-                f"Would merge {local} into {global_path} and delete the local file"
-            )
-            return
-        configfile.write_config(merged, global_path)
-        local.unlink()
-        self.prompts.say(f"Merged into {global_path} and removed {local}")
 
     def _step_existing_config(self) -> ExistingSetup | None:
         if self.config_path is not None and not self.config_path.is_file():
@@ -798,6 +745,8 @@ class Wizard:
             provision.download_model(model.url, destination, output=self.prompts.say)
         elif not destination.is_file():
             raise SetupAborted(f"{destination} does not exist")
+        # Docker creates a missing bind source as root; create it here instead.
+        provision.model_dir(self.home).mkdir(parents=True, exist_ok=True)
         provision.write_compose(
             compose_file,
             {
@@ -969,15 +918,8 @@ class Wizard:
 
     def _vector_store_from_raw(self, raw: dict[str, Any]) -> str:
         configured = raw.get("vector_store")
-        if isinstance(configured, str) and configured.strip().lower() in {
-            "sqlite-vec",
-            "faiss",
-            "qdrant",
-        }:
+        if isinstance(configured, str) and configured.strip().lower() in VECTOR_STORES:
             return configured.strip().lower()
-        qdrant = raw.get("qdrant")
-        if isinstance(qdrant, dict) and qdrant:
-            return "qdrant"
         return "sqlite-vec"
 
     def _existing_vector_store(self) -> str:

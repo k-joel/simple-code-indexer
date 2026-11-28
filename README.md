@@ -233,7 +233,7 @@ Where things land:
 | Path | Contents |
 |---|---|
 | `~/.simple-ci/config.yaml` | The only config file |
-| `~/.simple-ci/model/` | Downloaded GGUF models |
+| `~/.simple-ci/models/` | Downloaded GGUF models |
 | `~/.simple-ci/docker/` | Generated compose file + GPU bootstrap script |
 | uv tool environment (`uv tool dir`) | The pinned install the harnesses launch |
 | `<project>/.simple-ci/index.db` | SQLite index (per workspace), including the default vector table |

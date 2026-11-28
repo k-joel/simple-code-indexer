@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +15,7 @@ from simple_code_indexer.harnesses import load_harnesses
 from simple_code_indexer.setup_wizard import (
     SetupAborted,
     Wizard,
+    gitignore,
     gpu,
     provision,
 )
@@ -228,6 +229,21 @@ def _fake_tool_install(request, tmp_path, monkeypatch):
     monkeypatch.setattr(install_mod, "ensure_tool", fake_ensure_tool)
 
 
+@pytest.fixture(autouse=True)
+def _instant_wait_until(monkeypatch):
+    """Never let a wizard unit test sleep through a user-facing timeout.
+
+    The predicate is still evaluated, so a fake that reports ready takes the
+    ready branch; only the polling until the 120-180 s deadline is skipped.
+    Without this, any test whose fake never reports ready stalls the suite.
+    """
+
+    def instant(predicate: Callable[[], bool], **_kwargs: object) -> bool:
+        return any(predicate() for _ in range(3))
+
+    monkeypatch.setattr(provision, "wait_until", instant)
+
+
 @pytest.fixture
 def real_install() -> None:
     """Opt out of `_fake_tool_install` and use the real install seam."""
@@ -375,7 +391,7 @@ def test_auto_download_writes_compose_and_services(tmp_path: Path, monkeypatch) 
     assert "LLAMA_ARG_BATCH=2048" in embed["environment"]
     assert "LLAMA_ARG_UBATCH=2048" in embed["environment"]
     assert not any("N_GPU_LAYERS" in item for item in embed["environment"])
-    assert embed["volumes"] == ["../model:/models:ro"]
+    assert embed["volumes"] == ["../models:/models:ro"]
     assert "deploy" not in embed
     assert compose["services"]["qdrant"]["volumes"] == [
         "../qdrant_storage:/qdrant/storage"
@@ -385,7 +401,7 @@ def test_auto_download_writes_compose_and_services(tmp_path: Path, monkeypatch) 
         "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/"
         "Qwen3-Embedding-0.6B-Q8_0.gguf"
     )
-    model_file = home / ".simple-ci" / "model" / "Qwen3-Embedding-0.6B-Q8_0.gguf"
+    model_file = home / ".simple-ci" / "models" / "Qwen3-Embedding-0.6B-Q8_0.gguf"
     assert downloaded == [(expected, model_file)]
 
     document = _global(home)
@@ -620,7 +636,7 @@ def test_embedding_menu_lists_all_containers_with_running_marker(
 
 def test_download_menu_marks_downloaded_models(tmp_path: Path, monkeypatch) -> None:
     project, home, repo = _workspace(tmp_path)
-    model_dir = home / ".simple-ci" / "model"
+    model_dir = home / ".simple-ci" / "models"
     model_dir.mkdir(parents=True)
     (model_dir / CATALOG[0].filename).write_bytes(b"gguf")
     monkeypatch.setattr(
@@ -1070,38 +1086,6 @@ def test_scope_flag_is_rejected(capsys: pytest.CaptureFixture[str]) -> None:
 
     assert exc.value.code == 2
     assert "--scope was removed" in capsys.readouterr().err
-
-
-def test_local_config_is_migrated_and_removed(tmp_path: Path) -> None:
-    project, home, repo = _workspace(tmp_path)
-    local = project / ".simple-ci" / "config.yaml"
-    local.parent.mkdir(parents=True)
-    configfile.write_config(
-        {"version": 1, "vector_store": "qdrant", "embedding": {"model": "local"}},
-        local,
-    )
-    configfile.write_config(
-        {
-            "version": 1,
-            "embedding": {"base_url": "http://localhost:8080", "model": "global"},
-        },
-        home / ".simple-ci" / "config.yaml",
-    )
-    wizard = Wizard(
-        cwd=project,
-        home=home,
-        repo_root=repo,
-        prompts=ScriptedPrompter(yes=[True]),
-        runner=FakeRunner(),
-    )
-
-    wizard._step_migrate_local_config()
-
-    document = _global(home)
-    assert document["vector_store"] == "qdrant"
-    assert document["embedding"]["model"] == "local"
-    assert document["embedding"]["base_url"] == "http://localhost:8080"
-    assert not local.exists()
 
 
 def test_docker_missing_offers_winget_install(tmp_path: Path, monkeypatch) -> None:
@@ -1766,25 +1750,6 @@ def test_embedding_url_flag_forces_a_url(tmp_path: Path) -> None:
     assert "service" not in document["embedding"]
 
 
-def test_legacy_models_directory_is_migrated(tmp_path: Path) -> None:
-    project, home, repo = _workspace(tmp_path)
-    legacy = home / ".simple-ci" / "models"
-    legacy.mkdir(parents=True)
-    (legacy / "old.gguf").write_bytes(b"gguf")
-    wizard = Wizard(
-        cwd=project,
-        home=home,
-        repo_root=repo,
-        prompts=ScriptedPrompter(),
-        runner=FakeRunner(),
-    )
-
-    wizard._step_migrate_global_assets()
-
-    assert (home / ".simple-ci" / "model" / "old.gguf").is_file()
-    assert not legacy.exists()
-
-
 def test_faiss_branch_writes_no_qdrant_config(tmp_path: Path) -> None:
     prompts = ScriptedPrompter(choices=[2, 1], texts=[EMBED_URL, "", "my-model"])
     runner = _docker_runner()
@@ -1827,7 +1792,7 @@ def test_the_backend_default_follows_the_existing_config(tmp_path: Path) -> None
     )
 
     config.write_text("qdrant:\n  url: http://x:6333\n", encoding="utf-8")
-    assert wizard._existing_vector_store() == "qdrant"
+    assert wizard._existing_vector_store() == "sqlite-vec"
 
     config.write_text(
         "vector_store: faiss\nqdrant:\n  url: http://x:6333\n", encoding="utf-8"
@@ -2005,6 +1970,9 @@ def test_listing_the_harnesses_writes_nothing(
     monkeypatch.chdir(project)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    # The report only needs the table; a real runner would probe every
+    # harness binary on PATH with a 10 s cap per call.
+    monkeypatch.setattr(provision, "Runner", FakeRunner)
 
     assert wizard_run(["--harnesses"]) == 0
 
@@ -2205,6 +2173,11 @@ def test_gitignore_is_left_alone_outside_a_repository(
         tmp_path, harnesses="cursor", scope="project"
     )
     wizard.gitignore = True
+    # Force the not-a-repository branch: `tmp_path` can sit inside this checkout
+    # (a `--basetemp` under the repo inherits its `.git`), which would otherwise
+    # exercise the opposite branch. `is_git_workspace` itself is covered by
+    # tests/test_gitignore.py.
+    monkeypatch.setattr(gitignore, "is_git_workspace", lambda _workspace: False)
     result = install_mod.InstallResult(root=tmp_path / "tool-env", platform="linux")
 
     wizard._step_harnesses(result)
@@ -2215,8 +2188,6 @@ def test_gitignore_is_left_alone_outside_a_repository(
 def test_gitignore_already_covering_the_entry_is_not_rewritten(
     tmp_path: Path, monkeypatch
 ) -> None:
-    from simple_code_indexer.setup_wizard import gitignore
-
     wizard, project, _home, _repo = _scope_wizard(
         tmp_path, harnesses="cursor", scope="project"
     )

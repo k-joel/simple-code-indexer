@@ -38,8 +38,8 @@ appended to its entry by the wizard (from `simple_code_indexer.harnesses`).
 The server then asks that plugin — and only that plugin — for the workspace
 after the MCP handshake. The value is a stable harness id, never a path: it is
 install-scoped, so it is allowed under ADR-015 and, unlike an env var, visible
-in the client's own config. `SIMPLE_CI_HARNESS` is still read as a debug
-fallback. An entry installed before either marker existed is still served: when
+in the client's own config. `SIMPLE_CI_HARNESS` is read only as a permanent
+debug fallback. An entry installed before either marker existed is still served: when
 the process cwd is not a plausible project (the user home or an ancestor's
 executable directory), every plugin with a resolver is asked, marked one first.
 Discovery logic (files, sockets, IDE state) belongs in the plugin, not

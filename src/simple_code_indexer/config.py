@@ -329,10 +329,8 @@ def _managed_service(section: dict[str, Any], where: str) -> ManagedService | No
     )
 
 
-def _vector_store(
-    qdrant: dict[str, Any], file_value: str | None, env_value: str | None
-) -> str:
-    """SIMPLE_CI_VECTOR_STORE > `vector_store` > legacy `qdrant:` > sqlite-vec."""
+def _vector_store(file_value: str | None, env_value: str | None) -> str:
+    """SIMPLE_CI_VECTOR_STORE > `vector_store` > sqlite-vec."""
     for name, value in (("VECTOR_STORE", env_value), ("vector_store", file_value)):
         if value is None:
             continue
@@ -343,7 +341,7 @@ def _vector_store(
                 f"{label} must be one of {sorted(VECTOR_STORES)}, got {value!r}"
             )
         return normalized
-    return "qdrant" if qdrant else "sqlite-vec"
+    return "sqlite-vec"
 
 
 def _sqlite_vec_section(
@@ -445,7 +443,7 @@ def load_settings(
         if env_vector_store is not None
         else configfile.get_str(raw, "vector_store", where="config")
     )
-    vector_store = _vector_store(qdrant, file_vector_store, env_vector_store)
+    vector_store = _vector_store(file_vector_store, env_vector_store)
     vec_chunk_size, vec_mmap_size, vec_cache_size = _sqlite_vec_section(sqlite_vec)
     faiss_path = _faiss_path(
         env.get("FAISS_PATH") or configfile.get_str(faiss, "path", where="faiss"),

@@ -43,7 +43,7 @@ uv run simple-code-indexer install          # install/reinstall the tool env, ed
 uv run simple-code-indexer install --wheel  # same env, built wheel (prod validation; entry unchanged)
 uv run simple-code-indexer uninstall --dry-run   # show what an uninstall would remove
 uv run simple-code-indexer uninstall --yes       # remove tool env, config, services, models, MCP entries
-uv run simple-code-indexer uninstall --yes --keep-models   # same, but keep ~/.simple-ci/model/
+uv run simple-code-indexer uninstall --yes --keep-models   # same, but keep ~/.simple-ci/models/
 uvx simple-code-indexer setup    # supported entry point once published
 uvx simple-code-indexer serve    # what harness entries run (stdio MCP)
 uvx simple-code-indexer status   # workspace + index health for the cwd

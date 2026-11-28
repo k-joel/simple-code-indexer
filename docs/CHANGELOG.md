@@ -156,9 +156,32 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
   `HF_TOKEN`, `XDG_RUNTIME_DIR`) are unchanged. See the table in ARCH §6.4.
 - The sidecar daemon is spawned with `--workspace` and `--index-db` instead of inheriting
   `WORKSPACE_ROOT`/`INDEX_DB`.
+- **The downloaded-model cache moved to `~/.simple-ci/models/`** (was `~/.simple-ci/model/`), and the
+  generated compose file mounts `../models:/models:ro`. The wizard creates the directory when it
+  writes the compose file, so Docker never creates it as root. There is no migration: a leftover
+  singular `model/` is simply unused and can be deleted.
+- **A `qdrant:` section no longer selects the Qdrant backend.** `vector_store` (or
+  `SIMPLE_CI_VECTOR_STORE`) is now the only way to pick Qdrant; without it the backend is
+  `sqlite-vec`. The `qdrant:` block still supplies `qdrant.url`/`qdrant.collection`.
+
+### Removed
+
+- `setup` no longer offers to import a project-local `<workspace>/.simple-ci/config.yaml` into the
+  global config. The server has not read that file since config became global-only, so the prompt
+  was only ever a surprise. Move any settings you still need into `~/.simple-ci/config.yaml` by hand.
+- `setup` no longer offers to rename a pre-0.1 `~/.simple-ci/models` directory; the cache is
+  `~/.simple-ci/models/` and nothing migrates a different name any more.
 
 ### Fixed
 
+- **An index database with no `meta.vector_backend` row is invalidated and re-embedded** instead of
+  being assumed Qdrant-bound from leftover `qdrant_url`/`qdrant_collection` rows. Such a database can
+  no longer be accepted as an unchanged binding, so the next start rebuilds it once.
+- The Ubuntu CI job no longer spends ~12 of its ~13 minutes waiting out setup-wizard timeouts:
+  `tests/test_setup_wizard.py` replaces `provision.wait_until` with a few immediate predicate
+  checks in every test (a ready fake still takes the ready branch), and the `--harnesses` listing
+  test uses a fake runner instead of probing the host's real `PATH`. The module now runs in
+  seconds instead of ~12 minutes, with the same 72 tests.
 - The Windows CI job no longer fails 52 tests on a clean runner. `tests/conftest.py`
   always sets `TREE_SITTER_LANGUAGE_PACK_CACHE_DIR` — the developer's existing grammar
   cache, or a session-scoped temp directory — because the pack refuses to create the
