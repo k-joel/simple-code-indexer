@@ -47,7 +47,7 @@ in core; see `src/simple_code_indexer/harnesses/commandcode.py` for the
 ancestor-keyed example. `parent_watch.ancestor_chain()` is the generic helper
 for matching a live ancestor pid.
 
-**Never put per-project data in an entry** ([ADR-015](../docs/DECISIONS.md#adr-015-harness-entries-are-global-only-no-per-project-data)).
+**Never put per-project data in an entry** ([ADR-015](../docs/DECISIONS.md#adr-015-2026-11-13-global-harness-entries-carry-no-per-project-data)).
 Entries are written at global scope and serve every project, so `entry()` must not
 derive a `cwd` from `env`, and `env` must never be filled with
 `SIMPLE_CI_WORKSPACE_ROOT`, `SIMPLE_CI_INDEX_DB`, or `SIMPLE_CI_FAISS_PATH`.
@@ -58,7 +58,7 @@ the wizard passes an empty `env` to every builtin, so a generated entry has no
 one of ours is prefixed `SIMPLE_CI_`.
 The server resolves the workspace at runtime
 (`SIMPLE_CI_WORKSPACE_ROOT` > `--workspace` > MCP roots > the harness hook > cwd;
-see [ADR-018](../docs/DECISIONS.md#adr-018-mcp-roots-first-harness-published-workspace-third)).
+see [ADR-018](../docs/DECISIONS.md#adr-018-2026-11-20-mcp-roots-first-harness-published-workspace-third)).
 
 Detection is derived from `BINARIES` + `PROBE_ARGS` + `HOME_DIRS`: the binary is
 run with the probe args (default `--version`) and a zero exit is the strong

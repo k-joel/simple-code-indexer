@@ -96,7 +96,8 @@ _Avoid_: root dirs, client folders
 A workspace a harness plugin returns from its optional `resolve_workspace(cwd)` hook, normally
 selected by the install-scoped `serve --harness <NAME>` entry argument; an entry without the
 argument still gets every resolver asked when the cwd is implausible. All client-specific
-discovery stays inside the plugin. _Avoid_: harness cwd, plugin workspace
+discovery stays inside the plugin.
+_Avoid_: harness cwd, plugin workspace
 
 **File record**:
 The stored metadata for one indexed workspace file: path, language, size, content hash, mtime. The `language` value is a catalog language id, which is the tree-sitter grammar name.
@@ -107,11 +108,14 @@ The single generated table (`languages/catalog.py`) of every supported language:
 _Avoid_: language plugin, plugin folder
 
 **Data format**:
-A language in the catalog that must never be indexed — serialization, documentation, and VCS/tool config grammars (`.md`, `.txt`/vimdoc, `.json`, `.yaml`, `.toml`, and the rest of `catalog.DATA_FORMATS`). Those entries are not registered, so detection returns `None`. A filename match still wins, which is why `CMakeLists.txt` is CMake and not a denied `.txt`.
+A language in the catalog that must never be indexed — serialization, documentation, and VCS/tool config grammars (`.md`, `.txt`/vimdoc, `.json`, `.yaml`, `.toml`, and the rest of `catalog.DATA_FORMATS`). Those entries are not registered, so detection returns `None`; a filename match still wins, which is why `CMakeLists.txt` is CMake and not a denied `.txt`.
 _Avoid_: non-code file, text file
 
 **Symbol coverage**:
-Whether the indexed languages can resolve symbols at all. Reported by `symbol_lookup` as `none`/`partial`/`full` so a missing symbol is distinguishable from a language that produced no symbols; the hint points the caller at `search_code`. The catalog-level counterpart is `catalog.SYMBOL_GAPS`.
+Whether the indexed languages can resolve symbols at all, reported by `symbol_lookup` as
+`none`/`partial`/`full` so a missing symbol is distinguishable from a language that produced no
+symbols (the hint points the caller at `search_code`). The catalog-level counterpart is
+`catalog.SYMBOL_GAPS`.
 _Avoid_: symbol accuracy, symbol quality
 
 **Symbol node map**:
@@ -147,7 +151,7 @@ SQLite + FTS5 store over file records, symbols, and chunk text. Powers BM25/keyw
 _Avoid_: text index, full-text index, FTS index
 
 **Semantic index**:
-Vector store of chunk embeddings. Powers similarity search. Backed by the `vec_chunks` table
+Vector store of chunk embeddings powering similarity search. Backed by the `vec_chunks` table
 inside `index.db` by default, by a local FAISS file, or by a Qdrant collection when configured.
 _Avoid_: embedding index
 
@@ -188,11 +192,11 @@ _Avoid_: data directory, cache folder, `.index` (the retired name)
 
 **Config file**:
 The single global `~/.simple-ci/config.yaml` read at server startup (or the explicit
-`SIMPLE_CI_CONFIG` file; `none` disables discovery). A project-local
-`<workspace>/.simple-ci/config.yaml` is never read, and the wizard no longer imports one.
-Environment variables override individual file values. Records the vector-store
-backend, the embedding endpoint/model/dimension, the FAISS path or Qdrant URL, the sqlite-vec
-tuning values, the runtime mode, and any Docker services the server should start.
+`SIMPLE_CI_CONFIG` file; `none` disables discovery); a project-local
+`<workspace>/.simple-ci/config.yaml` is never read (the wizard no longer imports one), and
+environment variables override individual file values. Records the vector-store backend, the
+embedding endpoint/model/dimension, the FAISS path or Qdrant URL, the sqlite-vec tuning values,
+the runtime mode, and any Docker services the server should start.
 _Avoid_: settings, preferences, env file
 
 **Managed service**:
@@ -211,7 +215,7 @@ _Avoid_: installer, bootstrap, setup script (as a noun for the logic)
 **Collection name**:
 The Qdrant collection holding one workspace's vectors (Qdrant backend only):
 `code_index_{folder_slug}_{sha256(path)[:8]}_{embed_dim}`, with `_{embedding_fingerprint}`
-appended when the fingerprint is non-empty. Derived from the workspace so projects never share
+appended when the fingerprint is non-empty — derived from the workspace so projects never share
 vectors. Overridable with `QDRANT_COLLECTION`.
 _Avoid_: namespace, index name, vector store name
 
@@ -247,7 +251,8 @@ _Avoid_: adapter, integration, connector
 The wizard's proof that a harness is installed, in decreasing strength: `cli` (its binary answered
 `PROBE_ARGS`, default `--version`), `binary` (the binary is on `PATH`), `dir` (its config directory
 exists). The three are ORed, and the winning reason is shown in the harness menu and by
-`setup --harnesses`. _Avoid_: scan, discover, install check
+`setup --harnesses`.
+_Avoid_: scan, discover, install check
 
 **Harness marker**:
 The install-scoped `serve --harness <NAME>` argument a resolver-owning plugin's entry carries, so

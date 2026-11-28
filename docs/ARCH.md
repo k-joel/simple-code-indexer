@@ -5,7 +5,7 @@ exists today, not planned or historical designs. When this document and the code
 disagree, the code wins — update this document in the same change. Canonical
 terms live in [`GLOSSARY.md`](GLOSSARY.md), rationale in
 [`DECISIONS.md`](DECISIONS.md), open defects in [`ISSUES.md`](ISSUES.md),
-structural debt in [`ARCH_ISSUES.md`](ARCH_ISSUES.md), and operational gotchas
+structural debt in [`TECH_DEBT.md`](TECH_DEBT.md), and operational gotchas
 in [`NOTES.md`](NOTES.md).
 
 <!--
@@ -46,7 +46,7 @@ INCLUSION / EXCLUSION CRITERIA
 - EXCLUDE (ROUTE ELSEWHERE OR OMIT):
   - Why a choice was made / alternatives considered -> DECISIONS.md
   - Functional bugs or regressions -> ISSUES.md
-  - Structural debt, layer violations, or smells -> ARCH_ISSUES.md
+  - Structural debt, layer violations, or smells -> TECH_DEBT.md
   - Operational quirks or debugging tips -> NOTES.md
   - Standalone term definitions -> GLOSSARY.md
   - Speculative roadmaps, exhaustive line-by-line code dumps, or boilerplate
@@ -266,10 +266,11 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
     ## 13. Maintaining this document
 
     Update triggers and companion-doc split (`ARCH.md`, `DECISIONS.md`,
-    `ISSUES.md`, `ARCH_ISSUES.md`, `NOTES.md`, `GLOSSARY.md`).
+    `ISSUES.md`, `TECH_DEBT.md`, `NOTES.md`, `GLOSSARY.md`).
 -->
 
 ---
+
 
 ## 1. Purpose and scope
 
@@ -301,7 +302,7 @@ because the harness rejects them (ADR-005).
 
 ### 2.1 Sidecar (default, `mode: sidecar`)
 
-```
+```text
 harness process(es)
   │  stdio JSON-RPC (newline-delimited)
   ▼
@@ -373,7 +374,7 @@ than silently reverting to a competing embedded writer.
 
 ## 3. Indexing data flow
 
-```
+```text
 file saved in the workspace
   → native filesystem event
   → one recursive watchdog observer
@@ -707,7 +708,7 @@ same vectors and report the same cosine score.
 
 Global state (one per user):
 
-```
+```text
 ~/.simple-ci/
   config.yaml                 # the only config file
   docker/docker-compose.yml   # generated managed-service compose
@@ -717,9 +718,9 @@ Global state (one per user):
 ```
 
 Per-user install — the uv tool environment harness entries launch
-([ADR-019](DECISIONS.md#adr-019-pypi-distribution-uv-tool-install-replaces-the-git-copy-install)):
+([ADR-019](DECISIONS.md#adr-019-2026-11-21-pypi-distribution-uv-tool-install-replaces-the-git-copy-install)):
 
-```
+```text
 %APPDATA%/uv/tools/simple-code-indexer/                   # Windows
 ~/Library/Application Support/uv/tools/simple-code-indexer/   # macOS
 $XDG_DATA_HOME/uv/tools/simple-code-indexer/             # Linux, else ~/.local/share/uv/tools/...
@@ -753,7 +754,7 @@ overwrite otherwise (ISS-016).
 
 Per workspace (gitignore `.simple-ci/`):
 
-```
+```text
 <workspace>/.simple-ci/
   index.db                     # SQLite (plus -wal/-shm); holds vec_chunks by default
   index.db.lock                # writer lease
@@ -1317,12 +1318,12 @@ Harness launch commands preserve the harness cwd and are the same for both insta
 flavours: the uv tool environment's `bin/python -m simple_code_indexer serve` on
 POSIX and its windowless `Scripts/pythonw.exe -m simple_code_indexer serve` on
 Windows. Global entries are **workspace-free**
-([ADR-015](DECISIONS.md#adr-015-global-harness-entries-carry-no-per-project-data)):
+([ADR-015](DECISIONS.md#adr-015-2026-11-13-global-harness-entries-carry-no-per-project-data)):
 they carry the install-scoped interpreter only — never `WORKSPACE_ROOT`,
 `--workspace`, `cwd`, `INDEX_DB`, or `FAISS_PATH` — because the workspace is
 resolved at runtime (ADR-018). A project entry appends
 `--workspace <abs workspace>` and nothing else; that is the whole pin
-([ADR-022](DECISIONS.md#adr-022-harness-entries-can-be-project-scoped-pinned-by-serve---workspace)).
+([ADR-022](DECISIONS.md#adr-022-2026-11-23-harness-entries-can-be-project-scoped-pinned-by-serve---workspace)).
 The only entry marker the wizard writes for a resolver harness is the
 install-scoped `serve --harness <NAME>` argument; an entry carries no `env` block
 (ADR-024), and `SIMPLE_CI_HARNESS` is read only as a debug fallback. Because the
@@ -1553,7 +1554,7 @@ won (`env`, `roots`, `harness:<name>`, or `cwd`).
 
 ## 11. Install and launch architecture
 
-```
+```text
 uvx simple-code-indexer setup ──► uv tool install simple-code-indexer==<version>
                                      │
                                      ├─ ~/.simple-ci/config.yaml
@@ -1645,7 +1646,7 @@ Keep the split of responsibilities:
 - **`ARCH.md`** — how the system is structured and how data moves today.
 - **[`DECISIONS.md`](DECISIONS.md)** — why a structural choice was made.
 - **[`ISSUES.md`](ISSUES.md)** — open functional defects.
-- **[`ARCH_ISSUES.md`](ARCH_ISSUES.md)** — open structural debt and smells.
+- **[`TECH_DEBT.md`](TECH_DEBT.md)** — open structural debt and smells.
 - **[`NOTES.md`](NOTES.md)** — gotchas and operational oddities.
 - **[`GLOSSARY.md`](GLOSSARY.md)** — canonical domain terms.
 

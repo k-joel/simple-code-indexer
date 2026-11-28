@@ -36,7 +36,7 @@ STRUCTURE & FORMATTING
 - Entry order: Ascending `ISS-NNN` under `## Open`.
 - Required fields per entry (exact order, four bullets):
   - `Symptom`: Observable error, failing command, or broken behavior.
-  - `Where flagged`: `YYYY-MM-DD, <session or task context>`.
+  - `Where flagged`: `<session or task context>`.
   - `Cause`: Backticked `path/to/file:line` and concise root cause
     (write `Unknown (not yet inspected)` only if uninvestigated).
   - `Suggested fix`: Concrete command, code change, or doc update.
@@ -71,10 +71,10 @@ ANTI-PATTERNS
 EXAMPLE LAYOUT (4-SPACE INDENTED)
     ## Open
 
-    ### ISS-NNN: <short, specific summary>
+    ### ISS-NNN (YYYY-MM-DD): <short, specific summary>
 
     - **Symptom**: `<command or action>` fails with `<brief observed error>`.
-    - **Where flagged**: YYYY-MM-DD, <task or check where discovered>.
+    - **Where flagged**: <task or check where discovered>.
     - **Cause**: `<path/to/file>:<line>` <concise explanation of defect>.
     - **Suggested fix**: <exact command or minimal change>, then re-run
       `<verification command>`.

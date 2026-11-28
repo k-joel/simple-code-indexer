@@ -26,10 +26,10 @@ INCLUSION / EXCLUSION CRITERIA
 
 STRUCTURE & FORMATTING
 - Single H1: Keep `# Runbook` as the only H1 in the file.
-- Summary Index Table: Maintain `| RUN | Procedure |` under `## Entries` in ascending numeric order. Every row must link to its section anchor (`[NNN](#run-nnn-risk-kebab-case-title)`).
+- Summary Index Table: Maintain `| RUN | Procedure |` under `## Entries` in ascending numeric order. Every row must link to its section anchor (`[NNN](#run-nnn-yyy-mm-dd-risk-kebab-case-title)`).
 - File order: visible preamble -> this comment -> `## Entries` index table -> `## RUN-NNN ...` sections in ascending ID order.
 - IDs: sequential 3-digit zero-padded IDs (`RUN-NNN`, starting at 001). Assign the next free ID. Never renumber entries or reuse retired IDs.
-- Entry heading: `## RUN-NNN (<RISK>): <imperative task>` (append `[DRAFT]` if untested).
+- Entry heading: `## RUN-NNN (YYYY-MM-DD) (<RISK>): <imperative task>` (append `[DRAFT]` if untested).
 - Risk tags: `SAFE`, `OPERATOR`, `MANUAL`, `DESTRUCTIVE`. Combine with `, ` when multiple apply (e.g., `OPERATOR, MANUAL`).
 - Summary paragraph (required): 1-2 sentences right under the heading stating what the procedure does and what it does NOT cover.
 - Steps (required): numbered ordinal steps (`1.`, `2.`, ...), one action per step, copy-pasteable code block, and `Expected: <observable result>.` when it helps confirm success.
@@ -61,11 +61,11 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
 
     | RUN | Procedure |
     |---|---|
-    | [001](#run-001-risk-imperative-task) | <imperative task> |
+    | [001](#run-001-yyy-mm-dd-risk-imperative-task) | <imperative task> |
 
     ---
 
-    ## RUN-001 (OPERATOR): <imperative task>
+    ## RUN-001 (YYYY-MM-DD) (OPERATOR): <imperative task>
 
     <What this procedure does.> Does not <scope exclusion>. Rollback: <undo command, or "none; state change is irreversible">.
 
@@ -97,20 +97,21 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
 
 | RUN | Procedure |
 |---|---|
-| [001](#run-001-safe-probe-the-backing-services) | Probe the backing services |
-| [002](#run-002-safe-run-the-quality-gate-before-a-handoff) | Run the quality gate before a handoff |
-| [003](#run-003-operator-verify-a-live-mcp-session-with-the-stdio-probes) | Verify a live MCP session with the stdio probes |
-| [004](#run-004-destructive-rebuild-a-workspace-index-from-scratch) | Rebuild a workspace index from scratch |
-| [005](#run-005-operator-stop-a-sidecar-writer-daemon) | Stop a sidecar writer daemon |
-| [006](#run-006-safe-read-the-sidecar-session-timeline) | Read the sidecar session timeline |
-| [007](#run-007-safe-regenerate-the-language-catalog) | Regenerate the language catalog |
-| [008](#run-008-operator-rehearse-a-release-on-testpypi) | Rehearse a release on TestPyPI |
-| [009](#run-009-destructive-publish-a-release-to-pypi) | Publish a release to PyPI |
-| [010](#run-010-operator-install-the-editable-development-environment) | Install the editable development environment |
-| [011](#run-011-operator-validate-the-prod-wheel-install) | Validate the prod wheel install |
-| [012](#run-012-safe-verify-symbol-coverage-for-a-workspace) | Verify symbol coverage for a workspace |
+| [001](#run-001-2026-11-15-safe-probe-the-backing-services) | Probe the backing services |
+| [002](#run-002-2026-11-15-safe-run-the-quality-gate-before-a-handoff) | Run the quality gate before a handoff |
+| [003](#run-003-2026-11-15-operator-verify-a-live-mcp-session-with-the-stdio-probes) | Verify a live MCP session with the stdio probes |
+| [004](#run-004-2026-11-15-destructive-rebuild-a-workspace-index-from-scratch) | Rebuild a workspace index from scratch |
+| [005](#run-005-2026-11-15-operator-stop-a-sidecar-writer-daemon) | Stop a sidecar writer daemon |
+| [006](#run-006-2026-11-15-safe-read-the-sidecar-session-timeline) | Read the sidecar session timeline |
+| [007](#run-007-2026-11-18-safe-regenerate-the-language-catalog) | Regenerate the language catalog |
+| [008](#run-008-2026-11-21-operator-rehearse-a-release-on-testpypi) | Rehearse a release on TestPyPI |
+| [009](#run-009-2026-11-21-destructive-publish-a-release-to-pypi) | Publish a release to PyPI |
+| [010](#run-010-2026-11-21-operator-install-the-editable-development-environment) | Install the editable development environment |
+| [011](#run-011-2026-11-21-operator-validate-the-prod-wheel-install) | Validate the prod wheel install |
+| [012](#run-012-2026-11-22-safe-verify-symbol-coverage-for-a-workspace) | Verify symbol coverage for a workspace |
+| [013](#run-013-2026-11-23-operator-install-a-project-scope-harness-entry-and-verify-pickup) | Install a project-scope harness entry and verify pickup |
 
-## RUN-001 (SAFE): Probe the backing services
+## RUN-001 (2026-11-15) (SAFE): Probe the backing services
 
 Checks the embedding endpoint required by semantic search and Qdrant when `vector_store: qdrant` is selected. It does not check the index, sidecar writer, or harness session.
 
@@ -146,7 +147,7 @@ Checks the embedding endpoint required by semantic search and Qdrant when `vecto
 - **`embeddings WARN configured dim=...`**: the configuration and endpoint disagree. Align `embedding.dim` with the returned dimension before rebuilding an index.
 - **Embedding requests slow or time out with several workspaces open**: each workspace runs one writer daemon, but they share one embedding endpoint; each request is capped at 16 inputs with two in flight per process, yet N workspaces still multiply the load. Fix: close idle sessions or raise `embedding.timeout_s`.
 
-## RUN-002 (SAFE): Run the quality gate before a handoff
+## RUN-002 (2026-11-15) (SAFE): Run the quality gate before a handoff
 
 Runs lint, type checking, and tests. It does not format files, stage changes, or commit.
 
@@ -185,9 +186,9 @@ Runs lint, type checking, and tests. It does not format files, stage changes, or
 - **Pytest cannot write its temporary or cache directory**: keep `-p no:cacheprovider` and replace the `--basetemp` value with a writable directory outside the checkout.
 - **Many tests fail with `tree_sitter_language_pack.DownloadError: Could not determine a cache directory`**: the pack could not find (or create) the profile's cache root. The autouse fixture in `tests/conftest.py` always sets `TREE_SITTER_LANGUAGE_PACK_CACHE_DIR`, so this means the override was cleared — an outer test or harness that deletes `TREE_SITTER_LANGUAGE_PACK_CACHE_DIR` from the environment will bring it back. To prove the clean-runner path locally, point `LOCALAPPDATA` at a nonexistent directory (so no developer cache is found) and re-run.
 
-## RUN-003 (OPERATOR): Verify a live MCP session with the stdio probes
+## RUN-003 (2026-11-15) (OPERATOR): Verify a live MCP session with the stdio probes
 
-Tests the MCP stdio contract and index-on-save behavior without a harness. Run it from the workspace to index; it does not test a specific harness configuration or lifecycle.
+Tests the MCP stdio contract and index-on-save behavior without a harness. Run it from the workspace to index; it does not test a specific harness configuration or lifecycle. Rollback: none; the probe removes its own `watch_probe_tmp_<pid>.cpp` when it finishes.
 
 1. Probe the backing services:
 
@@ -226,9 +227,9 @@ Tests the MCP stdio contract and index-on-save behavior without a harness. Run i
 - **`get_status` reports the editor installation directory as the workspace**: the client spawns stdio children without a `cwd` (ISS-014). Check `workspace_source`: `roots` or `harness:<name>` should replace `cwd`. An entry without the `--harness` argument still gets `harness:<name>` (every resolver is asked when the cwd is an editor install), so a persistent `cwd` there means the plugin's discovery found no live window — check `~/.commandcode/ide/*.json` contains this window's extension-host pid. `load_settings` now refuses such a cwd with a `ConfigError` instead of building an empty index; re-run `simple-code-indexer setup --harnesses <name>` for the marker fast path, or set `WORKSPACE_ROOT` for a one-off diagnosis (remove it afterwards).
 - **`config_file: null` in `get_status`**: `~/.simple-ci/config.yaml` does not exist, and project-local configs are ignored. Fix: run `simple-code-indexer setup` or create the global file.
 
-## RUN-004 (DESTRUCTIVE): Rebuild a workspace index from scratch
+## RUN-004 (2026-11-15) (DESTRUCTIVE): Rebuild a workspace index from scratch
 
-Deletes one workspace's derived `.simple-ci/` data and rebuilds it through startup reconciliation. Source files, the global configuration, the uv tool environment, and other workspaces are untouched.
+Deletes one workspace's derived `.simple-ci/` data and rebuilds it through startup reconciliation. Source files, the global configuration, the uv tool environment, and other workspaces are untouched. Rollback: none; the deleted `.simple-ci/` data is derived and is rebuilt by the next startup (step 5).
 
 1. Confirm the target workspace and index path:
 
@@ -270,9 +271,9 @@ Deletes one workspace's derived `.simple-ci/` data and rebuilds it through start
 - **`pending_embeddings` stays high**: run the service probe, then inspect `get_status.services.embedding` and `.simple-ci/log/writer.log`.
 - **Semantic hits are empty with `ready: true`**: the workspace has no indexed files or the vector store has no chunks. Check the workspace and index counts.
 
-## RUN-005 (OPERATOR): Stop a sidecar writer daemon
+## RUN-005 (2026-11-15) (OPERATOR): Stop a sidecar writer daemon
 
-Stops one workspace's sidecar writer and removes stale discovery files after a forced stop. It does not stop readers, harnesses, or managed containers.
+Stops one workspace's sidecar writer and removes stale discovery files after a forced stop. It does not stop readers, harnesses, or managed containers. Rollback: open a reader session in the workspace; it spawns a fresh daemon.
 
 1. Read the discovery file and confirm its `workspace` is the target:
 
@@ -320,9 +321,9 @@ Stops one workspace's sidecar writer and removes stale discovery files after a f
 - **`daemon.json` is missing but a writer is running**: find the pid with `get_status.writer_pid` or the heartbeat rows in `index.db`. Do not kill processes by image name because other workspaces have their own daemons.
 - **The delete in RUN-004 still fails**: reread `daemon.json`, confirm the writer pid, and repeat the stop.
 
-## RUN-006 (SAFE): Read the sidecar session timeline
+## RUN-006 (2026-11-15) (SAFE): Read the sidecar session timeline
 
-Reads `writer.log` to identify attached harnesses, live session counts, and shutdown behavior. Use `get_status` for current state.
+Reads `writer.log` to identify attached harnesses, live session counts, and shutdown behavior. It does not report current state; use `get_status` for that.
 
 1. Read `get_status.writer_log_file` to identify the active writer log. The `log_file` field identifies the reader log instead.
 
@@ -349,7 +350,7 @@ Reads `writer.log` to identify attached harnesses, live session counts, and shut
 - **Repeated `workspace lock acquired` lines appear within seconds**: more than one daemon started. Stop the extras with RUN-005 and check for a slow daemon spawn.
 - **The tail contains mostly `db open ... (rw)` heartbeat lines**: use the filter in step 3 or increase the tail count.
 
-## RUN-007 (SAFE): Regenerate the language catalog
+## RUN-007 (2026-11-18) (SAFE): Regenerate the language catalog
 
 Rebuilds `src/simple_code_indexer/languages/catalog.py` from the pack's published language table. It does not touch the index; a version bump takes effect on the next writer start.
 
@@ -395,9 +396,9 @@ Rebuilds `src/simple_code_indexer/languages/catalog.py` from the pack's publishe
 - **`parsed only N language rows; table layout changed?`**: the docs page markup changed. Re-check `parse_table` against the saved page, using `--table <saved.html>` to iterate offline.
 - **`catalog is stale` right after regenerating**: the file was formatted or hand-edited. The generated output is authoritative — re-run the tool rather than editing `catalog.py`.
 
-## RUN-008 (OPERATOR): Rehearse a release on TestPyPI
+## RUN-008 (2026-11-21) (OPERATOR): Rehearse a release on TestPyPI
 
-Exercises the exact publish path without touching PyPI. Requires the `testpypi` GitHub environment and a pending Trusted Publisher registered at <https://test.pypi.org/manage/account/publishing/> (project `simple-code-indexer`, workflow `release.yml`, environment `testpypi`).
+Exercises the exact publish path without touching PyPI. Requires the `testpypi` GitHub environment and a pending Trusted Publisher registered at <https://test.pypi.org/manage/account/publishing/> (project `simple-code-indexer`, workflow `release.yml`, environment `testpypi`). Rollback: none; the rehearsal only touches TestPyPI, where an uploaded version cannot be re-uploaded — use an `rc` version for the next rehearsal.
 
 1. Confirm the build is sound locally:
 
@@ -421,15 +422,23 @@ Exercises the exact publish path without touching PyPI. Requires the `testpypi` 
    uvx --index-url https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/ --from "simple-code-indexer==$(uv run python -c "import re,pathlib; print(re.search(r'version = \"([^\"]+)\"', pathlib.Path('pyproject.toml').read_text()).group(1))")" simple-code-indexer version
    ```
 
+5. Verify the final observable state — TestPyPI serves the rehearsed version:
+
+   ```
+   curl -s https://test.pypi.org/pypi/simple-code-indexer/json
+   ```
+
+   Expected: the served version matches `pyproject.toml`, the version step 4 installed.
+
 **Troubleshooting**
 
 - **`invalid-publisher` / 403**: the pending publisher's repository, workflow filename, or environment name does not match `release.yml`. They must match exactly.
 - **`File already exists`**: TestPyPI cannot re-upload a version. Bump with `uv run python tools/release.py --bump patch` (which also needs `git push`) or rehearse with a `rc` version.
 - **Dependency resolution fails**: add `--extra-index-url https://pypi.org/simple/`; TestPyPI only mirrors the project itself.
 
-## RUN-009 (DESTRUCTIVE): Publish a release to PyPI
+## RUN-009 (2026-11-21) (DESTRUCTIVE): Publish a release to PyPI
 
-Irreversible: a published version can never be re-uploaded. Requires the `pypi` environment with required reviewers, a green CI run on `master`, and a pending Trusted Publisher on PyPI.
+Publishes the release to PyPI; it does not cover yanking a bad release (see Troubleshooting). Rollback: none; state change is irreversible — a published version can never be re-uploaded. Requires the `pypi` environment with required reviewers, a green CI run on `master`, and a pending Trusted Publisher on PyPI.
 
 1. Confirm CI is green on `master`, then cut the release. This bumps `pyproject.toml` + `uv.lock`, moves the CHANGELOG section, commits, tags `v<version>`, and pushes:
 
@@ -461,13 +470,22 @@ Irreversible: a published version can never be re-uploaded. Requires the `pypi` 
    Either way the harness entry is unchanged. `simple-code-indexer status` reports
    `install_kind`; `uv-receipt.toml` in the tool environment is the ground truth.
 
+5. Verify the final observable state:
+
+   ```
+   uvx simple-code-indexer version
+   simple-code-indexer status
+   ```
+
+   Expected: the version from `pyproject.toml` is served, and `status` reports the `install_kind` recorded in `uv-receipt.toml`.
+
 **Troubleshooting**
 
 - **`tag ... does not match pyproject version`**: `pyproject.toml` is the source of truth. Tag from `tools/release.py`, never by hand.
 - **`<version> is already on PyPI`**: some files uploaded before the failure. Yank the release on PyPI and publish the next patch; do not reuse the version.
 - **A bad release shipped**: use PyPI's *Yank* (it hides the version without freeing it), fix, then `--bump patch`.
 
-## RUN-010 (OPERATOR): Install the editable development environment
+## RUN-010 (2026-11-21) (OPERATOR): Install the editable development environment
 
 Installs this checkout as a **uv tool** and links it, so the harnesses you already configured serve your working tree and source edits are live without reinstalling. It does not run the wizard, write config, or touch a workspace index. Rollback: `simple-code-indexer uninstall --yes`.
 
@@ -507,6 +525,14 @@ Installs this checkout as a **uv tool** and links it, so the harnesses you alrea
 
 5. Restart the harness so it relaunches the entry. Existing sessions keep the old process until they restart.
 
+6. Re-verify the restarted harness serves the working tree (repeat step 4):
+
+   ```
+   & (Join-Path $envDir 'Scripts\python.exe') -c "import simple_code_indexer, pathlib; print(pathlib.Path(simple_code_indexer.__file__).resolve())"
+   ```
+
+   Expected: a path under `<repo>\src\simple_code_indexer\`; source edits are then visible without reinstalling.
+
 **Troubleshooting**
 
 - **`No source checkout found; installing the published wheel.`**: nothing to link, so this run silently took the wheel path. If you meant dev, pass `--repo-root <repo>`.
@@ -517,7 +543,7 @@ Installs this checkout as a **uv tool** and links it, so the harnesses you alrea
 - **Edits still not visible**: the harness is running the previous process. Restart it, then re-check step 4.
 - **`ImportError`/`ModuleNotFoundError` after deleting or moving the checkout**: this flavour cannot survive losing its tree by design. Re-clone and repeat step 2, or switch to RUN-011.
 
-## RUN-011 (OPERATOR): Validate the prod wheel install
+## RUN-011 (2026-11-21) (OPERATOR): Validate the prod wheel install
 
 Builds a real wheel from this checkout, installs it into the **same** uv tool environment, and confirms the harness entry still points at it — so this is how you test the artifact users get. It does not publish, run the wizard, or touch a workspace index. Rollback: re-run RUN-010 step 2 to restore the editable link.
 
@@ -586,7 +612,7 @@ Builds a real wheel from this checkout, installs it into the **same** uv tool en
   uv run simple-code-indexer install    # repoints the recorded entries at $exe
   ```
 
-## RUN-012 (SAFE): Verify symbol coverage for a workspace
+## RUN-012 (2026-11-22) (SAFE): Verify symbol coverage for a workspace
 
 Checks whether `symbol_lookup` can resolve symbols in the languages a workspace actually contains, and distinguishes "no such symbol" from "this language cannot produce symbols". It does not rebuild the index or change any configuration.
 
@@ -632,14 +658,13 @@ Checks whether `symbol_lookup` can resolve symbols in the languages a workspace 
 - **A language has a map but still resolves nothing**: its tags query may describe node types the grammar uses differently from the sample the map was verified against. Re-run `tools/gen_language_catalog.py --report` and check that language's entry.
 - **Symbols did not change after a catalog update**: the map version was not bumped, so no backfill was enqueued. Bump `SYMBOL_MAP_VERSION` in the generator (not `CATALOG_VERSION`) and restart the writer.
 
----
-
-## RUN-013 (OPERATOR): Install a project-scope harness entry and verify pickup
+## RUN-013 (2026-11-23) (OPERATOR): Install a project-scope harness entry and verify pickup
 
 Writes the MCP server into one workspace's own client config and pins it, then proves the client
 loads it. Global entries are never touched, and no settings file changes. Run this in a throwaway
 profile first: a non-dry-run setup writes the global config, the uv tool environment, and client
-configs (NOTES.md).
+configs (NOTES.md). Rollback: delete the project entry file (`opencode.json`) and its `.gitignore`
+line; global entries and settings are unaffected.
 
 1. Pick the project and (for a rehearsal) a redirected profile:
 

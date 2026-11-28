@@ -116,7 +116,6 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
 -->
 
 ---
-
 ## [Unreleased]
 
 ### Added
@@ -141,63 +140,6 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
 - `serve --harness <name>` names the plugin allowed to publish a session's workspace, and
   `serve --index-db <path>` overrides the index location. Generated harness entries use the first
   instead of an environment variable.
-
-### Changed
-
-- **Generated harness entries carry arguments, never environment variables** (ADR-024). Command
-  Code's entry no longer injects `SIMPLE_CI_HARNESS`; it passes `serve --harness commandcode`.
-  `entries.verify` warns about any entry that still carries an `env`/`environment`/`envs` block.
-- **Every environment variable of ours is prefixed `SIMPLE_CI_`**: `SIMPLE_CI_WORKSPACE_ROOT`,
-  `SIMPLE_CI_INDEX_DB`, `SIMPLE_CI_VECTOR_STORE`, `SIMPLE_CI_EMBED_*`, `SIMPLE_CI_SWEEP_SECONDS`,
-  `SIMPLE_CI_LOG_*`, `SIMPLE_CI_QDRANT_*`, `SIMPLE_CI_SQLITE_VEC_*`, `SIMPLE_CI_PREFETCH_GRAMMARS`
-  and `SIMPLE_CI_SYMBOL_FALLBACK`. **This is a breaking rename**: the bare spellings
-  (`WORKSPACE_ROOT`, `LOG_LEVEL`, `EMBED_MODEL`, …) are no longer read at all — rename them in a
-  shell profile or a hand-written harness entry. Third-party variables (`COMSPEC`, `ProgramFiles`,
-  `HF_TOKEN`, `XDG_RUNTIME_DIR`) are unchanged. See the table in ARCH §6.4.
-- The sidecar daemon is spawned with `--workspace` and `--index-db` instead of inheriting
-  `WORKSPACE_ROOT`/`INDEX_DB`.
-- **The downloaded-model cache moved to `~/.simple-ci/models/`** (was `~/.simple-ci/model/`), and the
-  generated compose file mounts `../models:/models:ro`. The wizard creates the directory when it
-  writes the compose file, so Docker never creates it as root. There is no migration: a leftover
-  singular `model/` is simply unused and can be deleted.
-- **A `qdrant:` section no longer selects the Qdrant backend.** `vector_store` (or
-  `SIMPLE_CI_VECTOR_STORE`) is now the only way to pick Qdrant; without it the backend is
-  `sqlite-vec`. The `qdrant:` block still supplies `qdrant.url`/`qdrant.collection`.
-
-### Removed
-
-- `setup` no longer offers to import a project-local `<workspace>/.simple-ci/config.yaml` into the
-  global config. The server has not read that file since config became global-only, so the prompt
-  was only ever a surprise. Move any settings you still need into `~/.simple-ci/config.yaml` by hand.
-- `setup` no longer offers to rename a pre-0.1 `~/.simple-ci/models` directory; the cache is
-  `~/.simple-ci/models/` and nothing migrates a different name any more.
-
-### Fixed
-
-- **An index database with no `meta.vector_backend` row is invalidated and re-embedded** instead of
-  being assumed Qdrant-bound from leftover `qdrant_url`/`qdrant_collection` rows. Such a database can
-  no longer be accepted as an unchanged binding, so the next start rebuilds it once.
-- The Ubuntu CI job no longer spends ~12 of its ~13 minutes waiting out setup-wizard timeouts:
-  `tests/test_setup_wizard.py` replaces `provision.wait_until` with a few immediate predicate
-  checks in every test (a ready fake still takes the ready branch), and the `--harnesses` listing
-  test uses a fake runner instead of probing the host's real `PATH`. The module now runs in
-  seconds instead of ~12 minutes, with the same 72 tests.
-- The Windows CI job no longer fails 52 tests on a clean runner. `tests/conftest.py`
-  always sets `TREE_SITTER_LANGUAGE_PACK_CACHE_DIR` — the developer's existing grammar
-  cache, or a session-scoped temp directory — because the pack refuses to create the
-  platform cache root itself and the redirected test profile has no `AppData\Local`.
-- CI actions moved off the deprecated Node 20 runtime: `astral-sh/setup-uv` v6 → v7,
-  `actions/upload-artifact` v4 → v7, `actions/download-artifact` v4 → v8, and
-  `softprops/action-gh-release` v2 → v3.
-- Cursor's newer standalone agent CLI (`agent`) is now recognised as an install of Cursor, alongside
-  the editor's `cursor` shell command.
-- Command Code is detected by `command-code` on every platform (`cmdc` on Windows, where bare `cmd`
-  is the shell), not by directory existence alone.
-- `opencode-cli` is no longer used for detection: the desktop bundle ships it outside `PATH`, so it
-  only remains a fallback for the client CLI.
-
-### Harness entries, project scope (ADR-022)
-
 - **Harness entries can now be installed per project, not just globally** (ADR-022). `setup` asks
   for a scope after the harness selection: `global` (the default, and mandatory when run from the
   home directory) or `project`, which writes the client's own project config — `.mcp.json`,
@@ -211,156 +153,6 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
   prompts, so a project install can be scripted.
 - A project install offers to add its config file and `.simple-ci/` to `.gitignore` (only inside a
   git repository, and never duplicating an entry that already covers them).
-- **Entries are written by each client's own `mcp add` when it has one** — `cmdc mcp add-json`,
-  `claude mcp add`, `gemini mcp add`, `opencode mcp add`, `pi mcp add`, `codex mcp add`, and
-  `cursor --add-mcp` — falling back to the wizard's config merge when the CLI is absent, does not
-  support the scope, or fails. All per-client flag knowledge lives in that client's `harnesses/*.py`
-  plugin. On Windows the ladder runs the path `shutil.which` resolved and routes `.cmd`/`.bat` shims
-  through `cmd /c`, so shim-based clients (Cursor, VS Code, npm CLIs) actually run instead of
-  silently falling back.
-- Cursor: its CLI is used for the global scope and the wizard records the file it really writes,
-  `%APPDATA%\Cursor\User\settings.json` under `mcp.servers` (verified on 3.31.15, which has no
-  `mcp remove` and rejects `--mcp-workspace`). That settings file is deliberately kept out of the
-  merge targets, because merging `mcpServers` into it would corrupt Cursor's editor settings.
-- Zed: `BINARIES`/`CLI_BINARIES` are now empty because `zed` on `PATH` is commonly authzed's SpiceDB
-  CLI, not the editor; detection relies on the config directory. Its Windows settings location
-  (`%APPDATA%\Zed\settings.json`) now wins over the XDG path when no file exists yet.
-- `enabled: true` is now written for Pi and Codex (Codex through a new `ENABLED` plugin flag, since
-  its marker-block TOML writer bypasses `entry()`), matching Goose/MiMo/Command Code. Clients that
-  do not document the key — OpenCode, VS Code, Cursor, Zed, Gemini CLI, Claude Code, Claude Desktop,
-  Windsurf — still get none.
-- MiMoCode's project config now prefers an existing `.mimocode/mimocode.jsonc`, and OpenCode's
-  project config also considers `.opencode/opencode.json(c)`; Windsurf/Devin gets its gitignored
-  `.devin/mcp_config.local.json` as a fallback.
-- `setup.harnesses` records `scope` and `workspace` per entry, so `--install-only` repoints the same
-  file with the same pin and a deselected harness is removed from the scope it was written in.
-
-### Changed
-
-- `setup` asks the periodic-sweep question (and its interval) as part of the global settings,
-  directly after the embedding model and vector store, instead of after the harness selection.
-  The prompt order is now: embedding model → vector store → sweep → harness entries
-  (global or project) → `.gitignore` (project scope only).
-- Choosing "Use the existing settings and continue" no longer re-asks the sweep question: the
-  stored `sweep_seconds` is kept as-is. It is a global setting, so only a fresh setup or a
-  reconfigure prompts for it; `--sweep-seconds` still overrides a reused config. The existing
-  setup summary now prints the enabled interval as `sweep:` right after `container:`, and omits
-  the line when the sweep is off.
-- **Default model is now EmbeddingGemma 2** (`embeddinggemma-2`, 768-dim), replacing
-  `Qwen3-Embedding-4B-Q6_K` (2560-dim) as the `EMBED_MODEL` / `EMBED_DIM` fallback and the
-  wizard's default for an existing endpoint or container. It is also the first catalog entry, so
-  `setup --yes` downloads it. An existing `config.yaml` keeps its recorded model and dimension.
-- **The wizard offers a 300 s sweep interval by default**, up from 45 s; the answer to the
-  enable/disable question is still off unless asked otherwise.
-- **`symbol_lookup` now works for 167 of the 322 indexable languages, up from 29** (ADR-020).
-  Symbol maps are derived at catalog-generation time from each grammar's own tags query
-  (`get_tags_query`), which names the real declaration node types; grammars that ship no tags query
-  fall back to a shape heuristic over their node kinds, and a hand-verified map covers the ones
-  neither reaches. Zig, Nim, Terraform, Nix, V, Odin, Gleam, CSS, SQL, Proto, Verilog, Haskell, R,
-  Elixir, Clojure, and the rest now resolve a real name instead of indexing no symbols.
-- `LanguageSpec.symbol_nodes` values accept a `<kind>@<field>` form, which requires the node to have
-  that field. It exists for grammars that reuse one node type for a declaration and a look-alike —
-  Haskell's `function` is both a definition (`name:`) and a type arrow (`result:`).
-- New extractors for grammars whose declarations the generic walker cannot reach: `extract_hcl`
-  (block labels — `resource "aws_instance" "web"` becomes `aws_instance.web`), `extract_cmake`
-  (`function()`/`macro()` names live in `argument_list`), `extract_sexpr_definitions` (Lisp forms
-  selected by head symbol), `extract_elixir` (a `call` whose target is a `def*` keyword), and
-  `extract_r_assignment` (`name <- function(...)`, named through the enclosing assignment).
-- `catalog.SYMBOL_GAPS` lists the languages that genuinely cannot resolve a symbol, and
-  `get_status.languages_without_symbol_maps` reports its size.
-- The pack's `process(symbols=True)` extractor is now enabled alongside `structure`; it sees
-  declarations the structure pass misses (Go `type` specs, Lua globals).
-- **`symbol_lookup` now resolves declarations inside embedded blocks** for Vue, Svelte, Astro, Heex,
-  Blade, and Templ (ADR-021). Each host's own injections query is run, the captured region is parsed
-  with the embedded grammar, and its symbols are reported at their line in the host file — so a
-  function in a `<script setup lang="ts">` block, a `def` in a Heex `<% %>` directive, or a `function`
-  in a Blade `@php` block is now findable. Typed script blocks are parsed as TypeScript, so
-  `interface`, `enum`, and generic declarations are indexed rather than dropped.
-- Twig and Jinja templates now resolve `{% macro %}` and `{% block %}` names, and Templ resolves its
-  `templ`, `script`, and `css` declarations. Symbol-mapped languages go 167 → 174 and
-  `catalog.SYMBOL_GAPS` 155 → 148.
-
-### Changed
-
-- **A symbol-map upgrade now re-parses the index once without re-embedding.** `catalog.VERSION`
-  drives a destructive reconcile, so it cannot be used for a map change; `SYMBOL_MAP_VERSION` stamps
-  `meta.symbol_map_version` instead and `indexer.backfill_symbols` rewrites only the `symbols` table.
-  Chunking, embeddings, and the vector store are untouched, so an upgrade costs one parse per file.
-- Grammar prefetch is now a fixed 44-language set in `catalog.PREFETCH` rather than "every
-  symbol-mapped grammar". With a map for most of the catalog the old rule would have downloaded the
-  whole pack on first run; a language outside the set still extracts symbols and loads its grammar
-  on first index.
-- The Make-style `signature` for a node with no `body` field now stops at the declaration line
-  instead of returning the whole node, so Zig's `FnProto` and similar no longer include the body.
-
-### Fixed
-
-- `--install-only` can no longer repoint a harness entry at an interpreter that does not exist.
-  The repin read the recorded harnesses from `~/.simple-ci/config.yaml` directly instead of
-  honouring `SIMPLE_CI_CONFIG`, so a run under a redirected (or fake) `uv tool dir` wrote that
-  path into real client configs; the entry then failed to spawn with no visible error. The record
-  is now read through the documented config resolution, and a missing
-  `<tool-env>/Scripts/pythonw.exe` is reported as a failure with the entries left untouched.
-- `uvx simple-code-indexer uninstall` on Windows no longer fails with
-  `Access is denied (os error 5)` while deleting the tool environment it is itself executing from.
-  It now detects the self-hosted case, removes everything else (entries, config, compose services,
-  model cache), leaves the environment intact, and prints `uv tool uninstall simple-code-indexer`
-  to run once the process exits; POSIX still removes the environment in-process.
-- `uvx simple-code-indexer setup` no longer fails with `Access is denied (os error 5)` or
-  `being used by another process (os error 32)` on Windows. uvx runs the setup from inside the
-  tool environment it was about to reinstall, and Windows will not let uv overwrite the
-  `simple-code-indexer.exe` / `python.exe` that are executing. A run that is itself serving from
-  that environment now skips the reinstall when the receipt already matches (an editable link to
-  the same checkout, or the pinned version) and otherwise reports the `uv tool install` command
-  to run from outside. Reinstalls from outside no longer pass `--force`, which also failed
-  whenever a harness's reader was live; they replace the package in place and still flip
-  editable↔wheel in the one environment the harness entries point at.
-- `symbol_lookup` no longer returns a language keyword as a symbol name. Grammars that declare
-  through a nested node (protobuf's `message`), a selector list (CSS `rule_set`), or a head symbol
-  (Clojure `defn`) resolved to the keyword itself before.
-- Setup and the harness loader no longer adopt a source checkout they are not running from. A
-  `site-packages` install nested inside some other project that happens to hold a
-  `src/simple_code_indexer/` tree made the wizard link that project and the loader read its
-  `harnesses/` drop-ins; both now require the tree that contains the running module.
-- `docs/`-adjacent process guidance for the ACP end-to-end run now says the harness identity is
-  asserted from `harness lookup: chain=…` / `reader session … harness=<image>(<pid>)` in
-  `reader.log`, instead of the `parent watchdog: watching …` line, which only ever reaches stderr
-  (`references/acp-test-process.md` §7.1). It also documents stopping `opencode-cli serve --service`
-  before the run, because a freshly written global entry is picked up by that always-on process and
-  makes `get_status.sessions` read 2.
-
-### Changed (install model)
-
-- **The project is now published to PyPI and installed with `uv tool install`** (ADR-019).
-  `uvx simple-code-indexer setup` installs a version-pinned environment; harness entries launch
-  its interpreter directly instead of a copy of the git working tree. This removes the
-  self-updating `run_server.py` launcher (`git pull` + `uv sync` on every start) and the
-  `%APPDATA%/simple-code-indexer` install copy.
-- **The legacy install-copy machinery is gone entirely**: `install_root`, `target_root`,
-  `legacy_install_root`, `setup.install_root`, `--install-dir`, and the wizard's migrate/delete
-  path for a pre-PyPI copy. A copy from the old installer is left alone; delete it yourself.
-- **`setup.py` is deleted.** Its only remaining job was passing `--repo-root`, so the wizard now
-  finds a source checkout itself (a parent holding this package's own `src/` tree) and
-  `simple-code-indexer install` replaces the bootstrap, including installing `uv` when missing.
-- **One console command with subcommands**: `setup`, `install`, `serve`, `uninstall`, `status`,
-  `version`. A bare invocation still starts the MCP server, so existing harness entries keep
-  working. `--no-git-pull` and the `SIMPLE_CI_GIT_PULL` pin are
-  gone, as is `--install-dir`. `python -m simple_code_indexer` now works.
-- **`checkout` install mode is removed; an editable `uv tool install` replaces it.** The
-  default from a source checkout is now an editable install (`uv tool install --editable
-  <checkout>`), so edits are live without reinstalling, and `--wheel` builds and installs a real
-  wheel for prod validation. Both land in the *same* uv tool environment, so an install never
-  rewrites a harness entry — you can switch back and forth freely. `--install-mode`,
-  `--no-install`, and `setup.install_mode` (now `setup.install_kind`) are gone, as is the
-  `uv run --project` entry form; the setup summary and `status.install_kind` show which flavour
-  is live. **Existing entries written by a `--install-mode checkout` setup still point at
-  `<repo>/.venv`** — re-run `simple-code-indexer setup` (or `install`) once to repoint them.
-- Package metadata modernised for PyPI: SPDX `license = "Apache-2.0"` + `license-files`
-  (PEP 639), project URLs, keywords, classifiers.
-- `requirements.txt` removed: it was unused and had drifted (missing `sqlite-vec`).
-
-### Added
-
 - **`references/acp-test-process.md` and `references/mcp-test-process.md` now document the uv install
   model**: tool environment via `uv tool dir`, the `<tool-env>/Scripts/pythonw.exe -m
   simple_code_indexer serve` entry, editable vs wheel flavours from `uv-receipt.toml`, and
@@ -423,9 +215,168 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
   (ADR-015 still holds) and optional at runtime: an entry without it falls back to asking every
   resolver when cwd is implausible. Re-run `python setup.py --harnesses commandcode` to add it to
   an existing install (the fast path).
+- `docs/RUNBOOK.md`: numbered operator procedures (`RUN-001` upward) for service probes, the
+  quality gate, live MCP verification, index rebuilds, sidecar shutdown, and log reading. The
+  file header carries the maintenance contract and the evidence rules for new entries.
+- Per-workspace sidecar writer daemon (ADR-014). Every harness still spawns its own
+  stdio MCP server, but those servers are now **readers**: one detached daemon owns
+  `index.db`, `vectors.faiss`, the Qdrant collection, the watcher, the writer thread,
+  the sweep timer, and the managed Docker services. Multiple harnesses in one workspace
+  all get working tools. The daemon exits after the last registered session plus
+  `idle_grace_s` (default 60 s) and is respawned by the next session.
+- `mode` (`sidecar` by default, or `embedded`), `idle_grace_s`, and `heartbeat_s` in
+  `config.yaml`; `SIMPLE_CI_MODE`, `IDLE_GRACE_S`, and `HEARTBEAT_S` override them.
+  `mode: embedded` restores the old single-process writer.
+- `get_status` now reports `role` (`reader`/`writer`), `index_ready`, `writer_pid`,
+  `writer_ok`, `writer_heartbeat_age_s`, `writer_log_file`, `daemon_endpoint`,
+  `sessions`, `harnesses`, and `vector_index_age_s`.
+- The sidecar daemon logs to `<workspace>/.simple-ci/log/writer.log` and reader sessions
+  to `reader.log`; `mode: embedded` uses `embed.log`. All three use the same
+  `log.max_bytes` / `log.backups` rotation. `reader.log` is shared by readers, so its
+  rotation is best-effort.
+- Harness plugins for **Goose** and **Pi**. Goose is written to its YAML
+  `%APPDATA%\Block\goose\config\config.yaml` (or `~/.config/goose/config.yaml`) under
+  `extensions.<name>` with `type: stdio`, `cmd`, `args`, `envs`; Pi is written to
+  `~/.pi/agent/mcp.json` (or `.pi/mcp.json`) under `mcpServers` with `exposure: direct` so the
+  three tools are declared to the model. Harness plugins can now use `FORMAT = "yaml"` in
+  addition to JSON and TOML.
+- Sidecar lifecycle logging: the daemon logs each client hello (`sidecar client connected`), each
+  `REGISTER`/disconnect with the live session and harness list, the configured idle grace and
+  heartbeat, and `sidecar stopped`; readers log their session id, workspace, harness process,
+  registration, unregistration, and close. `reader.log` remains shared by every reader in the
+  workspace.
+- `setup.py` asks whether to run a periodic reconciliation sweep (default: no) and accepts
+  `--sweep-seconds N` for non-interactive runs. `get_status` reports the configured interval as
+  `sweep_seconds` (0 = sweeps off).
+- `setup.py --no-git-pull` (debug): write `SIMPLE_CI_GIT_PULL=0` into the harness
+  entries so the installed launcher skips its `git pull`, for testing the installed
+  snapshot. With `--install-only` it also rewrites the entries already recorded in
+  `setup.harnesses`.
+- `setup.py --install-only`: copy this checkout to the per-user install directory and exit,
+  without prompts, config, services, harness entries, or an environment sync of the copy.
+  `--install-dir` and `--dry-run` are honored.
+- `references/mcp-test-process.md`: a repeatable end-to-end MCP integration test that installs
+  from scratch, hands the live session to a secondary harness agent, and verifies indexing,
+  retrieval and shutdown.
+- Harness lifecycle watchdog: the server now exits when a process in its launch chain
+  disappears (uv's venv trampoline and uv launcher included), so a harness that keeps the stdio
+  pipe open can no longer leave the server sweeping after the harness dies.
+  `SIMPLE_CI_PARENT_WATCH=0` disables it. Verified end-to-end against OpenCode 2.2.5: closing the
+  desktop UI stopped the server in ~2 s even though `opencode-cli serve --service` stayed alive
+  and the stdin pipe never closed.
+- `get_status` now reports `vectors_indexed` and `pending_embeddings`, and semantic
+  `search_code` responses include `ready`, `pending_embeddings`, and a `message` while vectors
+  are still being written. A semantic query fired during indexing now says the index is warming
+  up instead of silently returning `hits: []`.
 
 ### Changed
 
+- Project docs refreshed to the standard layout: every doc in `docs/` embeds its maintenance guide, ADR and RUN entries carry dated headings, NOTES entries are date-stamped, and stale `docs/ARCH_ISSUES.md` references now point at `docs/TECH_DEBT.md`.
+- **Generated harness entries carry arguments, never environment variables** (ADR-024). Command
+  Code's entry no longer injects `SIMPLE_CI_HARNESS`; it passes `serve --harness commandcode`.
+  `entries.verify` warns about any entry that still carries an `env`/`environment`/`envs` block.
+- **BREAKING:** **Every environment variable of ours is prefixed `SIMPLE_CI_`**: `SIMPLE_CI_WORKSPACE_ROOT`,
+  `SIMPLE_CI_INDEX_DB`, `SIMPLE_CI_VECTOR_STORE`, `SIMPLE_CI_EMBED_*`, `SIMPLE_CI_SWEEP_SECONDS`,
+  `SIMPLE_CI_LOG_*`, `SIMPLE_CI_QDRANT_*`, `SIMPLE_CI_SQLITE_VEC_*`, `SIMPLE_CI_PREFETCH_GRAMMARS`
+  and `SIMPLE_CI_SYMBOL_FALLBACK`. **This is a breaking rename**: the bare spellings
+  (`WORKSPACE_ROOT`, `LOG_LEVEL`, `EMBED_MODEL`, …) are no longer read at all — rename them in a
+  shell profile or a hand-written harness entry. Third-party variables (`COMSPEC`, `ProgramFiles`,
+  `HF_TOKEN`, `XDG_RUNTIME_DIR`) are unchanged. See the table in ARCH §6.4.
+- The sidecar daemon is spawned with `--workspace` and `--index-db` instead of inheriting
+  `WORKSPACE_ROOT`/`INDEX_DB`.
+- **BREAKING:** **The downloaded-model cache moved to `~/.simple-ci/models/`** (was `~/.simple-ci/model/`), and the
+  generated compose file mounts `../models:/models:ro`. The wizard creates the directory when it
+  writes the compose file, so Docker never creates it as root. There is no migration: a leftover
+  singular `model/` is simply unused and can be deleted.
+- **A `qdrant:` section no longer selects the Qdrant backend.** `vector_store` (or
+  `SIMPLE_CI_VECTOR_STORE`) is now the only way to pick Qdrant; without it the backend is
+  `sqlite-vec`. The `qdrant:` block still supplies `qdrant.url`/`qdrant.collection`.
+- **Entries are written by each client's own `mcp add` when it has one** — `cmdc mcp add-json`,
+  `claude mcp add`, `gemini mcp add`, `opencode mcp add`, `pi mcp add`, `codex mcp add`, and
+  `cursor --add-mcp` — falling back to the wizard's config merge when the CLI is absent, does not
+  support the scope, or fails. All per-client flag knowledge lives in that client's `harnesses/*.py`
+  plugin. On Windows the ladder runs the path `shutil.which` resolved and routes `.cmd`/`.bat` shims
+  through `cmd /c`, so shim-based clients (Cursor, VS Code, npm CLIs) actually run instead of
+  silently falling back.
+- Cursor: its CLI is used for the global scope and the wizard records the file it really writes,
+  `%APPDATA%\Cursor\User\settings.json` under `mcp.servers` (verified on 3.31.15, which has no
+  `mcp remove` and rejects `--mcp-workspace`). That settings file is deliberately kept out of the
+  merge targets, because merging `mcpServers` into it would corrupt Cursor's editor settings.
+- Zed: `BINARIES`/`CLI_BINARIES` are now empty because `zed` on `PATH` is commonly authzed's SpiceDB
+  CLI, not the editor; detection relies on the config directory. Its Windows settings location
+  (`%APPDATA%\Zed\settings.json`) now wins over the XDG path when no file exists yet.
+- `enabled: true` is now written for Pi and Codex (Codex through a new `ENABLED` plugin flag, since
+  its marker-block TOML writer bypasses `entry()`), matching Goose/MiMo/Command Code. Clients that
+  do not document the key — OpenCode, VS Code, Cursor, Zed, Gemini CLI, Claude Code, Claude Desktop,
+  Windsurf — still get none.
+- MiMoCode's project config now prefers an existing `.mimocode/mimocode.jsonc`, and OpenCode's
+  project config also considers `.opencode/opencode.json(c)`; Windsurf/Devin gets its gitignored
+  `.devin/mcp_config.local.json` as a fallback.
+- `setup.harnesses` records `scope` and `workspace` per entry, so `--install-only` repoints the same
+  file with the same pin and a deselected harness is removed from the scope it was written in.
+- `setup` asks the periodic-sweep question (and its interval) as part of the global settings,
+  directly after the embedding model and vector store, instead of after the harness selection.
+  The prompt order is now: embedding model → vector store → sweep → harness entries
+  (global or project) → `.gitignore` (project scope only).
+- Choosing "Use the existing settings and continue" no longer re-asks the sweep question: the
+  stored `sweep_seconds` is kept as-is. It is a global setting, so only a fresh setup or a
+  reconfigure prompts for it; `--sweep-seconds` still overrides a reused config. The existing
+  setup summary now prints the enabled interval as `sweep:` right after `container:`, and omits
+  the line when the sweep is off.
+- **Default model is now EmbeddingGemma 2** (`embeddinggemma-2`, 768-dim), replacing
+  `Qwen3-Embedding-4B-Q6_K` (2560-dim) as the `EMBED_MODEL` / `EMBED_DIM` fallback and the
+  wizard's default for an existing endpoint or container. It is also the first catalog entry, so
+  `setup --yes` downloads it. An existing `config.yaml` keeps its recorded model and dimension.
+- **The wizard offers a 300 s sweep interval by default**, up from 45 s; the answer to the
+  enable/disable question is still off unless asked otherwise.
+- **`symbol_lookup` now works for 167 of the 322 indexable languages, up from 29** (ADR-020).
+  Symbol maps are derived at catalog-generation time from each grammar's own tags query
+  (`get_tags_query`), which names the real declaration node types; grammars that ship no tags query
+  fall back to a shape heuristic over their node kinds, and a hand-verified map covers the ones
+  neither reaches. Zig, Nim, Terraform, Nix, V, Odin, Gleam, CSS, SQL, Proto, Verilog, Haskell, R,
+  Elixir, Clojure, and the rest now resolve a real name instead of indexing no symbols.
+- `LanguageSpec.symbol_nodes` values accept a `<kind>@<field>` form, which requires the node to have
+  that field. It exists for grammars that reuse one node type for a declaration and a look-alike —
+  Haskell's `function` is both a definition (`name:`) and a type arrow (`result:`).
+- New extractors for grammars whose declarations the generic walker cannot reach: `extract_hcl`
+  (block labels — `resource "aws_instance" "web"` becomes `aws_instance.web`), `extract_cmake`
+  (`function()`/`macro()` names live in `argument_list`), `extract_sexpr_definitions` (Lisp forms
+  selected by head symbol), `extract_elixir` (a `call` whose target is a `def*` keyword), and
+  `extract_r_assignment` (`name <- function(...)`, named through the enclosing assignment).
+- `catalog.SYMBOL_GAPS` lists the languages that genuinely cannot resolve a symbol, and
+  `get_status.languages_without_symbol_maps` reports its size.
+- The pack's `process(symbols=True)` extractor is now enabled alongside `structure`; it sees
+  declarations the structure pass misses (Go `type` specs, Lua globals).
+- **`symbol_lookup` now resolves declarations inside embedded blocks** for Vue, Svelte, Astro, Heex,
+  Blade, and Templ (ADR-021). Each host's own injections query is run, the captured region is parsed
+  with the embedded grammar, and its symbols are reported at their line in the host file — so a
+  function in a `<script setup lang="ts">` block, a `def` in a Heex `<% %>` directive, or a `function`
+  in a Blade `@php` block is now findable. Typed script blocks are parsed as TypeScript, so
+  `interface`, `enum`, and generic declarations are indexed rather than dropped.
+- Twig and Jinja templates now resolve `{% macro %}` and `{% block %}` names, and Templ resolves its
+  `templ`, `script`, and `css` declarations. Symbol-mapped languages go 167 → 174 and
+  `catalog.SYMBOL_GAPS` 155 → 148.
+- **A symbol-map upgrade now re-parses the index once without re-embedding.** `catalog.VERSION`
+  drives a destructive reconcile, so it cannot be used for a map change; `SYMBOL_MAP_VERSION` stamps
+  `meta.symbol_map_version` instead and `indexer.backfill_symbols` rewrites only the `symbols` table.
+  Chunking, embeddings, and the vector store are untouched, so an upgrade costs one parse per file.
+- Grammar prefetch is now a fixed 44-language set in `catalog.PREFETCH` rather than "every
+  symbol-mapped grammar". With a map for most of the catalog the old rule would have downloaded the
+  whole pack on first run; a language outside the set still extracts symbols and loads its grammar
+  on first index.
+- The Make-style `signature` for a node with no `body` field now stops at the declaration line
+  instead of returning the whole node, so Zig's `FnProto` and similar no longer include the body.
+- **BREAKING:** **The project is now published to PyPI and installed with `uv tool install`** (ADR-019).
+  `uvx simple-code-indexer setup` installs a version-pinned environment; harness entries launch
+  its interpreter directly instead of a copy of the git working tree. This removes the
+  self-updating `run_server.py` launcher (`git pull` + `uv sync` on every start) and the
+  `%APPDATA%/simple-code-indexer` install copy.
+- **One console command with subcommands**: `setup`, `install`, `serve`, `uninstall`, `status`,
+  `version`. A bare invocation still starts the MCP server, so existing harness entries keep
+  working. `--no-git-pull` and the `SIMPLE_CI_GIT_PULL` pin are
+  gone, as is `--install-dir`. `python -m simple_code_indexer` now works.
+- Package metadata modernised for PyPI: SPDX `license = "Apache-2.0"` + `license-files`
+  (PEP 639), project URLs, keywords, classifiers.
 - **BREAKING:** the default `vector_store` is now `sqlite-vec`. A workspace whose config does
   not set `vector_store` explicitly is rebound on first start, which invalidates the old index
   and re-embeds it once (vectors are never migrated). Configs that say `vector_store: faiss` or
@@ -460,16 +411,138 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
   `sys.path` instead of the venv's `pythonw.exe` redirector, which kept a second Python process
   alive for the daemon's whole lifetime. One workspace costs one fewer Python process; readers
   (owned by the harness) and the per-consumer MCP clients are unchanged (ISS-016).
+- OpenCode entries now set `codemode: false`, so the three tools are exposed directly instead
+  of through Code Mode.
+- Documentation: `docs/ARCH.md` is now the live architecture overview — topology, data flow,
+  domain/data model, component design, and testing — replacing the retired technical-design
+  document.
+  Individual decisions stay in `docs/DECISIONS.md` and structural debt in
+  `docs/ARCH_ISSUES.md`. The domain glossary moved to `docs/GLOSSARY.md`, and all references
+  were updated.
+- Architecture decision records are consolidated into a single
+  [docs/DECISIONS.md](DECISIONS.md), compressed to Context / Decision / Consequences. The
+  `docs/adr/` folder is gone; the superseded all-in-one-process entry was folded into the
+  sidecar decision and the rest renumbered 001–014.
+- Runtime logs are split by role: `embed.log` (`mode: embedded`), `writer.log` (sidecar
+  daemon), and `reader.log` (sidecar MCP readers), all with the same rotation settings.
+  The old `sci.log*` files are no longer written or rotated; delete them by hand.
+- **BREAKING:** The default runtime is now the sidecar topology: the MCP server is a read-only query
+  process, and one daemon per workspace performs all indexing. Closing one harness no
+  longer affects another, and the index stays fresh while any session is attached.
+  Set `SIMPLE_CI_MODE=embedded` (or `mode: embedded`) to keep the old all-in-one process.
+- Readers reload the published FAISS file when its mtime/size changes and validate (but
+  never create) the Qdrant collection. A reader that starts before the index exists
+  returns empty results with `ready: false` instead of crashing.
+- The periodic reconciliation sweep is now opt-in and **off by default** (`sweep_seconds: 0`).
+  The file watcher is the primary index path; the startup reconcile still runs once at server
+  start. When enabled, the interval doubles while the workspace is idle — no watcher events or
+  an empty sweep — up to 10 minutes, and resets on activity. With sweeps off, a dormant timer
+  temporarily runs them only while chunks are waiting for embeddings, stopping again once none
+  are pending, so a transient embedding outage still heals without a full walk every minute.
+- Chunks are now 30-line windows with 15-line overlap instead of 80-line blocks. The
+  embedding model mean-pools each input, so focused windows retrieve markedly better:
+  on the 42-query benchmark R@1 rose 0.667 → 0.786, R@5 0.952 → 1.000, R@10 0.976 → 1.000,
+  and nDCG@10 0.746 → 0.870. The chunker profile is part of the vector identity, so the
+  first start after upgrading automatically re-embeds the workspace.
+- Semantic search de-duplicates overlapping chunks: it over-fetches vector hits and drops
+  any hit whose line range overlaps a higher-ranked chunk from the same file, so the
+  overlapping windows do not crowd the top-10 with near-duplicates.
+- Harness entries launch the installed copy through
+  `uv run --project <install> --no-sync python <install>/run_server.py` instead of
+  hardcoding the copy's `.venv\Scripts\python.exe`. `--project` preserves the caller's
+  cwd, so workspace inference is unchanged.
+- README rewritten as a user-facing document: identity, differentiation, status, and quick
+  start first; operator procedures (probes, index rebuilds, log reading, diagnosis) now live
+  only in `docs/RUNBOOK.md`. Stale claims fixed: the harness list now shows all 13 builtins
+  (Goose and Pi were missing), the retrieval benchmark set is 42 queries (not 40), and the
+  clone command uses the real repository URL.
 
 ### Removed
 
-- **The `plugins/` drop-in folder and the `builtin/` module-per-language layout.** Language
+- `setup` no longer offers to import a project-local `<workspace>/.simple-ci/config.yaml` into the
+  global config. The server has not read that file since config became global-only, so the prompt
+  was only ever a surprise. Move any settings you still need into `~/.simple-ci/config.yaml` by hand.
+- `setup` no longer offers to rename a pre-0.1 `~/.simple-ci/models` directory; the cache is
+  `~/.simple-ci/models/` and nothing migrates a different name any more.
+- **BREAKING:** **The legacy install-copy machinery is gone entirely**: `install_root`, `target_root`,
+  `legacy_install_root`, `setup.install_root`, `--install-dir`, and the wizard's migrate/delete
+  path for a pre-PyPI copy. A copy from the old installer is left alone; delete it yourself.
+- **BREAKING:** **`setup.py` is deleted.** Its only remaining job was passing `--repo-root`, so the wizard now
+  finds a source checkout itself (a parent holding this package's own `src/` tree) and
+  `simple-code-indexer install` replaces the bootstrap, including installing `uv` when missing.
+- **BREAKING:** **`checkout` install mode is removed; an editable `uv tool install` replaces it.** The
+  default from a source checkout is now an editable install (`uv tool install --editable
+  <checkout>`), so edits are live without reinstalling, and `--wheel` builds and installs a real
+  wheel for prod validation. Both land in the *same* uv tool environment, so an install never
+  rewrites a harness entry — you can switch back and forth freely. `--install-mode`,
+  `--no-install`, and `setup.install_mode` (now `setup.install_kind`) are gone, as is the
+  `uv run --project` entry form; the setup summary and `status.install_kind` show which flavour
+  is live. **Existing entries written by a `--install-mode checkout` setup still point at
+  `<repo>/.venv`** — re-run `simple-code-indexer setup` (or `install`) once to repoint them.
+- `requirements.txt` removed: it was unused and had drifted (missing `sqlite-vec`).
+- **BREAKING:** **The `plugins/` drop-in folder and the `builtin/` module-per-language layout.** Language
   support is a generated table; extending it means editing the generator. The `NAME`-based
   override and extension-stealing rules are gone with it.
-- `get_status.plugins_loaded` (replaced by `languages_loaded`).
+- **BREAKING:** `get_status.plugins_loaded` (replaced by `languages_loaded`).
+- **BREAKING:** The Cline builtin harness. The desktop client did not keep or read the wizard's settings
+  file, so `setup.py` no longer offers `--harnesses cline`; use OpenCode or another harness.
 
 ### Fixed
 
+- **An index database with no `meta.vector_backend` row is invalidated and re-embedded** instead of
+  being assumed Qdrant-bound from leftover `qdrant_url`/`qdrant_collection` rows. Such a database can
+  no longer be accepted as an unchanged binding, so the next start rebuilds it once.
+- The Ubuntu CI job no longer spends ~12 of its ~13 minutes waiting out setup-wizard timeouts:
+  `tests/test_setup_wizard.py` replaces `provision.wait_until` with a few immediate predicate
+  checks in every test (a ready fake still takes the ready branch), and the `--harnesses` listing
+  test uses a fake runner instead of probing the host's real `PATH`. The module now runs in
+  seconds instead of ~12 minutes, with the same 72 tests.
+- The Windows CI job no longer fails 52 tests on a clean runner. `tests/conftest.py`
+  always sets `TREE_SITTER_LANGUAGE_PACK_CACHE_DIR` — the developer's existing grammar
+  cache, or a session-scoped temp directory — because the pack refuses to create the
+  platform cache root itself and the redirected test profile has no `AppData\Local`.
+- CI actions moved off the deprecated Node 20 runtime: `astral-sh/setup-uv` v6 → v7,
+  `actions/upload-artifact` v4 → v7, `actions/download-artifact` v4 → v8, and
+  `softprops/action-gh-release` v2 → v3.
+- Cursor's newer standalone agent CLI (`agent`) is now recognised as an install of Cursor, alongside
+  the editor's `cursor` shell command.
+- Command Code is detected by `command-code` on every platform (`cmdc` on Windows, where bare `cmd`
+  is the shell), not by directory existence alone.
+- `opencode-cli` is no longer used for detection: the desktop bundle ships it outside `PATH`, so it
+  only remains a fallback for the client CLI.
+- `--install-only` can no longer repoint a harness entry at an interpreter that does not exist.
+  The repin read the recorded harnesses from `~/.simple-ci/config.yaml` directly instead of
+  honouring `SIMPLE_CI_CONFIG`, so a run under a redirected (or fake) `uv tool dir` wrote that
+  path into real client configs; the entry then failed to spawn with no visible error. The record
+  is now read through the documented config resolution, and a missing
+  `<tool-env>/Scripts/pythonw.exe` is reported as a failure with the entries left untouched.
+- `uvx simple-code-indexer uninstall` on Windows no longer fails with
+  `Access is denied (os error 5)` while deleting the tool environment it is itself executing from.
+  It now detects the self-hosted case, removes everything else (entries, config, compose services,
+  model cache), leaves the environment intact, and prints `uv tool uninstall simple-code-indexer`
+  to run once the process exits; POSIX still removes the environment in-process.
+- `uvx simple-code-indexer setup` no longer fails with `Access is denied (os error 5)` or
+  `being used by another process (os error 32)` on Windows. uvx runs the setup from inside the
+  tool environment it was about to reinstall, and Windows will not let uv overwrite the
+  `simple-code-indexer.exe` / `python.exe` that are executing. A run that is itself serving from
+  that environment now skips the reinstall when the receipt already matches (an editable link to
+  the same checkout, or the pinned version) and otherwise reports the `uv tool install` command
+  to run from outside. Reinstalls from outside no longer pass `--force`, which also failed
+  whenever a harness's reader was live; they replace the package in place and still flip
+  editable↔wheel in the one environment the harness entries point at.
+- `symbol_lookup` no longer returns a language keyword as a symbol name. Grammars that declare
+  through a nested node (protobuf's `message`), a selector list (CSS `rule_set`), or a head symbol
+  (Clojure `defn`) resolved to the keyword itself before.
+- Setup and the harness loader no longer adopt a source checkout they are not running from. A
+  `site-packages` install nested inside some other project that happens to hold a
+  `src/simple_code_indexer/` tree made the wizard link that project and the loader read its
+  `harnesses/` drop-ins; both now require the tree that contains the running module.
+- `docs/`-adjacent process guidance for the ACP end-to-end run now says the harness identity is
+  asserted from `harness lookup: chain=…` / `reader session … harness=<image>(<pid>)` in
+  `reader.log`, instead of the `parent watchdog: watching …` line, which only ever reaches stderr
+  (`references/acp-test-process.md` §7.1). It also documents stopping `opencode-cli serve --service`
+  before the run, because a freshly written global entry is picked up by that always-on process and
+  makes `get_status.sessions` read 2.
 - The sidecar daemon can no longer leave a stale `daemon.json` behind after it exits. Windows
   refuses to delete a file another process is reading, and every reader polls that file, so the
   running daemon's shutdown silently failed to remove it while the polling reader kept answering
@@ -520,115 +593,10 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
   is never overridden, so a terminal launch still indexes where it was started. If nothing
   publishes a workspace, `load_settings` raises a `ConfigError` naming the directory and the
   remedy instead of building an empty index where it cannot even write the log.
-
-- `docs/RUNBOOK.md`: numbered operator procedures (`RUN-001` upward) for service probes, the
-  quality gate, live MCP verification, index rebuilds, sidecar shutdown, and log reading. The
-  file header carries the maintenance contract and the evidence rules for new entries.
-- Per-workspace sidecar writer daemon (ADR-014). Every harness still spawns its own
-  stdio MCP server, but those servers are now **readers**: one detached daemon owns
-  `index.db`, `vectors.faiss`, the Qdrant collection, the watcher, the writer thread,
-  the sweep timer, and the managed Docker services. Multiple harnesses in one workspace
-  all get working tools. The daemon exits after the last registered session plus
-  `idle_grace_s` (default 60 s) and is respawned by the next session.
-- `mode` (`sidecar` by default, or `embedded`), `idle_grace_s`, and `heartbeat_s` in
-  `config.yaml`; `SIMPLE_CI_MODE`, `IDLE_GRACE_S`, and `HEARTBEAT_S` override them.
-  `mode: embedded` restores the old single-process writer.
-- `get_status` now reports `role` (`reader`/`writer`), `index_ready`, `writer_pid`,
-  `writer_ok`, `writer_heartbeat_age_s`, `writer_log_file`, `daemon_endpoint`,
-  `sessions`, `harnesses`, and `vector_index_age_s`.
-- The sidecar daemon logs to `<workspace>/.simple-ci/log/writer.log` and reader sessions
-  to `reader.log`; `mode: embedded` uses `embed.log`. All three use the same
-  `log.max_bytes` / `log.backups` rotation. `reader.log` is shared by readers, so its
-  rotation is best-effort.
-- Harness plugins for **Goose** and **Pi**. Goose is written to its YAML
-  `%APPDATA%\Block\goose\config\config.yaml` (or `~/.config/goose/config.yaml`) under
-  `extensions.<name>` with `type: stdio`, `cmd`, `args`, `envs`; Pi is written to
-  `~/.pi/agent/mcp.json` (or `.pi/mcp.json`) under `mcpServers` with `exposure: direct` so the
-  three tools are declared to the model. Harness plugins can now use `FORMAT = "yaml"` in
-  addition to JSON and TOML.
-- OpenCode entries now set `codemode: false`, so the three tools are exposed directly instead
-  of through Code Mode.
-- Sidecar lifecycle logging: the daemon logs each client hello (`sidecar client connected`), each
-  `REGISTER`/disconnect with the live session and harness list, the configured idle grace and
-  heartbeat, and `sidecar stopped`; readers log their session id, workspace, harness process,
-  registration, unregistration, and close. `reader.log` remains shared by every reader in the
-  workspace.
-- `setup.py` asks whether to run a periodic reconciliation sweep (default: no) and accepts
-  `--sweep-seconds N` for non-interactive runs. `get_status` reports the configured interval as
-  `sweep_seconds` (0 = sweeps off).
-- `setup.py --no-git-pull` (debug): write `SIMPLE_CI_GIT_PULL=0` into the harness
-  entries so the installed launcher skips its `git pull`, for testing the installed
-  snapshot. With `--install-only` it also rewrites the entries already recorded in
-  `setup.harnesses`.
-- `setup.py --install-only`: copy this checkout to the per-user install directory and exit,
-  without prompts, config, services, harness entries, or an environment sync of the copy.
-  `--install-dir` and `--dry-run` are honored.
-- `references/mcp-test-process.md`: a repeatable end-to-end MCP integration test that installs
-  from scratch, hands the live session to a secondary harness agent, and verifies indexing,
-  retrieval and shutdown.
-- Harness lifecycle watchdog: the server now exits when a process in its launch chain
-  disappears (uv's venv trampoline and uv launcher included), so a harness that keeps the stdio
-  pipe open can no longer leave the server sweeping after the harness dies.
-  `SIMPLE_CI_PARENT_WATCH=0` disables it. Verified end-to-end against OpenCode 2.2.5: closing the
-  desktop UI stopped the server in ~2 s even though `opencode-cli serve --service` stayed alive
-  and the stdin pipe never closed.
-- `get_status` now reports `vectors_indexed` and `pending_embeddings`, and semantic
-  `search_code` responses include `ready`, `pending_embeddings`, and a `message` while vectors
-  are still being written. A semantic query fired during indexing now says the index is warming
-  up instead of silently returning `hits: []`.
-
-### Changed
-
-- Documentation: `docs/ARCH.md` is now the live architecture overview — topology, data flow,
-  domain/data model, component design, and testing — replacing the retired technical-design
-  document.
-  Individual decisions stay in `docs/DECISIONS.md` and structural debt in
-  `docs/ARCH_ISSUES.md`. The domain glossary moved to `docs/GLOSSARY.md`, and all references
-  were updated.
-- Architecture decision records are consolidated into a single
-  [docs/DECISIONS.md](DECISIONS.md), compressed to Context / Decision / Consequences. The
-  `docs/adr/` folder is gone; the superseded all-in-one-process entry was folded into the
-  sidecar decision and the rest renumbered 001–014.
-- Runtime logs are split by role: `embed.log` (`mode: embedded`), `writer.log` (sidecar
-  daemon), and `reader.log` (sidecar MCP readers), all with the same rotation settings.
-  The old `sci.log*` files are no longer written or rotated; delete them by hand.
-- The default runtime is now the sidecar topology: the MCP server is a read-only query
-  process, and one daemon per workspace performs all indexing. Closing one harness no
-  longer affects another, and the index stays fresh while any session is attached.
-  Set `SIMPLE_CI_MODE=embedded` (or `mode: embedded`) to keep the old all-in-one process.
-- Readers reload the published FAISS file when its mtime/size changes and validate (but
-  never create) the Qdrant collection. A reader that starts before the index exists
-  returns empty results with `ready: false` instead of crashing.
-- The periodic reconciliation sweep is now opt-in and **off by default** (`sweep_seconds: 0`).
-  The file watcher is the primary index path; the startup reconcile still runs once at server
-  start. When enabled, the interval doubles while the workspace is idle — no watcher events or
-  an empty sweep — up to 10 minutes, and resets on activity. With sweeps off, a dormant timer
-  temporarily runs them only while chunks are waiting for embeddings, stopping again once none
-  are pending, so a transient embedding outage still heals without a full walk every minute.
-- Chunks are now 30-line windows with 15-line overlap instead of 80-line blocks. The
-  embedding model mean-pools each input, so focused windows retrieve markedly better:
-  on the 42-query benchmark R@1 rose 0.667 → 0.786, R@5 0.952 → 1.000, R@10 0.976 → 1.000,
-  and nDCG@10 0.746 → 0.870. The chunker profile is part of the vector identity, so the
-  first start after upgrading automatically re-embeds the workspace.
-- Semantic search de-duplicates overlapping chunks: it over-fetches vector hits and drops
-  any hit whose line range overlaps a higher-ranked chunk from the same file, so the
-  overlapping windows do not crowd the top-10 with near-duplicates.
-- Harness entries launch the installed copy through
-  `uv run --project <install> --no-sync python <install>/run_server.py` instead of
-  hardcoding the copy's `.venv\Scripts\python.exe`. `--project` preserves the caller's
-  cwd, so workspace inference is unchanged.
-- README rewritten as a user-facing document: identity, differentiation, status, and quick
-  start first; operator procedures (probes, index rebuilds, log reading, diagnosis) now live
-  only in `docs/RUNBOOK.md`. Stale claims fixed: the harness list now shows all 13 builtins
-  (Goose and Pi were missing), the retrieval benchmark set is 42 queries (not 40), and the
-  clone command uses the real repository URL.
-
-### Fixed
-
 - Harness entries no longer contain per-project paths. The OpenCode, Goose, and Pi plugins used to
   turn a `WORKSPACE_ROOT` value into an entry `cwd`, and debugging sessions hand-pinned
   `WORKSPACE_ROOT` into global entries — so one project's absolute path became the workspace for
-  every project opened afterwards. Entries are now install-scoped only ([ADR-015](DECISIONS.md#adr-015-harness-entries-are-global-only-no-per-project-data));
+  every project opened afterwards. Entries are now install-scoped only ([ADR-015](DECISIONS.md#adr-015-2026-11-13-global-harness-entries-carry-no-per-project-data));
   the workspace comes from the harness spawn cwd as before.
 - Windows no longer opens stray console windows when a harness starts the MCP server. Recent
   harness entries launched `uv.exe`, and the sidecar daemon was spawned with `DETACHED_PROCESS`;
@@ -699,8 +667,4 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
   than 10 minutes) are ignored. A duplicate spawned just before a forced stop could previously
   win the freed writer lease and outlive the cleanup that killed the published daemon.
 
-### Removed
-
-- The Cline builtin harness. The desktop client did not keep or read the wizard's settings
-  file, so `setup.py` no longer offers `--harnesses cline`; use OpenCode or another harness.
-
+[unreleased]: https://github.com/k-joel/simple-code-indexer/compare/27b5670...HEAD
