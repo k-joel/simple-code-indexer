@@ -131,7 +131,7 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
   extension-only and GUI clients are still offered. The menu says which signal won —
   `— detected: cursor --version` versus `— detected: config dir .cursor`. A config directory left
   behind by an uninstall no longer counts as the only evidence.
-- **The harness menu prefills from the saved selection** (ADR-026, amended by ADR-029). A re-run
+- **The harness menu prefills from the saved selection and detection** (ADR-029). A re-run
   preselects what `setup.harnesses` recorded **and** detection still confirms — a recorded client
   that is no longer installed is pruned from the record (its reachable entries are removed first)
   instead of being offered again. Two shortcut rows, "Select all detected" and "Unselect all", lead the
@@ -272,12 +272,19 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
 
 ### Changed
 
+- **`docs/DECISIONS.md` now records only current, accepted decisions.** Every entry was rewritten
+  to describe the system as it is, with no status lines and no supersession history: the ignore
+  policy folded into save-time indexing (ADR-001), the single global settings file into the
+  env-var conventions (ADR-024), the harness-menu preselect rule into the install record
+  (ADR-029), and the `filelock` writer lease into the `psutil` entry (ADR-030). Five IDs were
+  retired (009, 013, 023, 026, 031) and the remaining IDs kept, so existing `ADR-NNN` references
+  stay valid; model and sweep defaults now live only in `ARCH.md` rather than as an ADR.
 - **`get_status.writer_heartbeat_age_s` is now `writer_age_s`** (ADR-032). The writer no longer
   refreshes `meta` on a timer, so the field reports writer uptime from
   `meta.writer_started_at` instead of the age of a heartbeat row; `writer_ok` now comes from a
   real process probe on `writer_pid`.
 - **The writer lease and process inspection use libraries instead of hand-written platform
-  branches** (ADR-030, ADR-031): `workspace_lock.FileLock` wraps `filelock` with
+  branches** (ADR-030): `workspace_lock.FileLock` wraps `filelock` with
   `preserve_lock_file=True`, and `parent_watch` uses `psutil` for the process table, liveness
   and executable paths. Neither has a `sys.platform` branch any more.
 - **BREAKING:** **`setup.harnesses` rows are `name` + `scope` only** (ADR-029). The global config no
@@ -289,8 +296,7 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
 - **Setup validates the record against detection** (ADR-029). A recorded harness that is no longer
   installed is pruned — its entries are removed first wherever they can still be reached — and the
   menu preselects only harnesses that are both recorded and detected. A first run preselects
-  nothing (the "Select all detected" row covers it); this supersedes ADR-026's "the recorded
-  selection wins outright".
+  nothing (the "Select all detected" row covers it); this is ADR-029's preselect rule.
 - Project docs refreshed to the standard layout: every doc in `docs/` embeds its maintenance guide, ADR and RUN entries carry dated headings, NOTES entries are date-stamped, and stale `docs/ARCH_ISSUES.md` references now point at `docs/TECH_DEBT.md`.
 - **Generated harness entries carry arguments, never environment variables** (ADR-024). Command
   Code's entry no longer injects `SIMPLE_CI_HARNESS`; it passes `serve --harness commandcode`.
@@ -630,7 +636,7 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
 - Harness entries no longer contain per-project paths. The OpenCode, Goose, and Pi plugins used to
   turn a `WORKSPACE_ROOT` value into an entry `cwd`, and debugging sessions hand-pinned
   `WORKSPACE_ROOT` into global entries — so one project's absolute path became the workspace for
-  every project opened afterwards. Entries are now install-scoped only ([ADR-015](DECISIONS.md#adr-015-2026-11-13-global-harness-entries-carry-no-per-project-data));
+  every project opened afterwards. Entries are now install-scoped only ([ADR-015](DECISIONS.md#adr-015-2026-11-13-global-harness-entries-and-the-global-config-carry-no-project-data));
   the workspace comes from the harness spawn cwd as before.
 - Windows no longer opens stray console windows when a harness starts the MCP server. Recent
   harness entries launched `uv.exe`, and the sidecar daemon was spawned with `DETACHED_PROCESS`;

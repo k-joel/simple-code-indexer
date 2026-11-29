@@ -716,7 +716,7 @@ Global state (one per user):
 ```
 
 Per-user install — the uv tool environment harness entries launch
-([ADR-019](DECISIONS.md#adr-019-2026-11-21-pypi-distribution-uv-tool-install-replaces-the-git-copy-install)):
+([ADR-019](DECISIONS.md#adr-019-2026-11-21-distribution-is-a-pypi-wheel-installed-as-a-uv-tool)):
 
 ```text
 %APPDATA%/uv/tools/simple-code-indexer/                   # Windows
@@ -1329,7 +1329,7 @@ Harness launch commands preserve the harness cwd and are the same for both insta
 flavours: the uv tool environment's `bin/python -m simple_code_indexer serve` on
 POSIX and its windowless `Scripts/pythonw.exe -m simple_code_indexer serve` on
 Windows. Global entries are **workspace-free**
-([ADR-015](DECISIONS.md#adr-015-2026-11-13-global-harness-entries-carry-no-per-project-data)):
+([ADR-015](DECISIONS.md#adr-015-2026-11-13-global-harness-entries-and-the-global-config-carry-no-project-data)):
 they carry the install-scoped interpreter only — never `WORKSPACE_ROOT`,
 `--workspace`, `cwd`, `INDEX_DB`, or `FAISS_PATH` — because the workspace is
 resolved at runtime (ADR-018). A project entry appends

@@ -28,7 +28,7 @@ and no entry to launch, so the wizard — not `install` — is the first command
 
 ## Install model (what the commands below assume)
 
-Everything here descends from [ADR-019](../docs/DECISIONS.md#adr-019-2026-11-21-pypi-distribution-uv-tool-install-replaces-the-git-copy-install):
+Everything here descends from [ADR-019](../docs/DECISIONS.md#adr-019-2026-11-21-distribution-is-a-pypi-wheel-installed-as-a-uv-tool):
 
 | Piece | Value |
 |---|---|
@@ -158,7 +158,7 @@ Rules:
    run, never the default.
 2. **Never pin the workspace in a harness entry.** The driver passes `cwd` on `session/new`; the
    entry stays workspace-free
-   ([ADR-015](../docs/DECISIONS.md#adr-015-2026-11-13-global-harness-entries-carry-no-per-project-data)).
+   ([ADR-015](../docs/DECISIONS.md#adr-015-2026-11-13-global-harness-entries-and-the-global-config-carry-no-project-data)).
    `get_status.workspace` is how you confirm what actually happened.
 3. **Assert on payloads, never on prose.** A model claiming success is not evidence; the JSON the
    tool returned is.

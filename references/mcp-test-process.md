@@ -32,7 +32,7 @@ The primary agent owns §1–§5 and §7. The secondary agent only ever sees the
 
 ## Install model (what the commands below assume)
 
-Everything here descends from [ADR-019](../docs/DECISIONS.md#adr-019-2026-11-21-pypi-distribution-uv-tool-install-replaces-the-git-copy-install):
+Everything here descends from [ADR-019](../docs/DECISIONS.md#adr-019-2026-11-21-distribution-is-a-pypi-wheel-installed-as-a-uv-tool):
 
 | Piece | Value |
 |---|---|
@@ -252,7 +252,7 @@ For `vector_store: faiss`, swap the import for `faiss`; for `qdrant`, the client
 ### 4.4 Confirm the workspace is inferred, never pinned
 
 The server indexes its process cwd, so the harness must spawn the entry **inside the project**.
-The entry itself must stay workspace-free ([ADR-015](../docs/DECISIONS.md#adr-015-2026-11-13-global-harness-entries-carry-no-per-project-data)):
+The entry itself must stay workspace-free ([ADR-015](../docs/DECISIONS.md#adr-015-2026-11-13-global-harness-entries-and-the-global-config-carry-no-project-data)):
 no `WORKSPACE_ROOT`, no `cwd`, no `INDEX_DB` — those keys are per-project data in a file that
 serves every project, and a leftover path silently indexes one fixed tree forever after.
 

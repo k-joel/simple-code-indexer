@@ -1,4 +1,4 @@
-# simple-code-indexer 🔍 — code search that indexes itself
+# simple-code-indexer 🔍
 
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB?style=flat-square)](https://www.python.org/downloads/) [![Platforms: Windows, macOS, Linux](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-3776AB?style=flat-square)](https://github.com/k-joel/simple-code-indexer#quick-start) [![License: Apache-2.0](https://img.shields.io/github/license/k-joel/simple-code-indexer?style=flat-square)](LICENSE) [![Last commit](https://img.shields.io/github/last-commit/k-joel/simple-code-indexer?style=flat-square)](https://github.com/k-joel/simple-code-indexer/commits/master)
 
