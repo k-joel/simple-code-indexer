@@ -1272,6 +1272,11 @@ are independent call chains, so a cache would need a TTL and hidden global state
 gone — the same verdict the old Windows handle path reached — which keeps `_pid_alive` and the
 daemon reaper unchanged.
 
+**Mitigation**: the CI test job runs on a uv-managed interpreter
+(`UV_PYTHON_PREFERENCE=only-managed`) with a guard step, because `sqlite-vec` — the default
+vector store — needs `enable_load_extension`, which some system builds lack (the macOS runner's
+`/usr/local/bin/python3.12` does). That is also what `uv tool install` gives users.
+
 **Rejected alternatives**: report §3.2 (`sysconfig.get_path` for `Scripts`/`bin`) — it reads the
 *running* interpreter's scheme, so `InstallResult(root=…, platform="win32")` would return
 `bin` on a Linux host and break the test that exercises the Windows layout from any host; the
