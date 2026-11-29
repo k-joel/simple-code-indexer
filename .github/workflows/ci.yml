@@ -22,6 +22,13 @@ jobs:
         # ancestor_install_dirs / the venv-trampoline check can be verified.
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      # uv-managed interpreters are the ones that can load SQLite extensions
+      # (sqlite-vec is the default backend). The macOS runner's
+      # /usr/local/bin/python3.12 is built without enable_load_extension, so
+      # `only-managed` forces a download there; `uv tool install`, which is how
+      # users install this, also gives them a managed interpreter.
+      UV_PYTHON_PREFERENCE: only-managed
     steps:
       - uses: actions/checkout@v5
         with:
@@ -31,11 +38,20 @@ jobs:
         uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
+          python-version: "3.12"
 
       - name: Install the project (editable)
         # `uv sync` installs the project itself editable, so the suite runs
         # against the working tree, not a copy.
         run: uv sync --locked
+
+      - name: Interpreter can load SQLite extensions
+        # sqlite-vec is the default vector store, and a system interpreter
+        # built without enable_load_extension turns that into 28 confusing
+        # test failures. Fail here, with the reason, instead.
+        shell: bash
+        run: |
+          uv run python -c 'import sqlite3, sys; ok = hasattr(sqlite3.Connection, "enable_load_extension"); print("extension loading OK:", sys.executable) if ok else print("FAIL: no SQLite extension loading, needs a uv-managed interpreter:", sys.executable); sys.exit(0 if ok else 1)'
 
       - name: Lint
         run: uv run ruff check .
