@@ -553,12 +553,16 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
   `site-packages` install nested inside some other project that happens to hold a
   `src/simple_code_indexer/` tree made the wizard link that project and the loader read its
   `harnesses/` drop-ins; both now require the tree that contains the running module.
-- `docs/`-adjacent process guidance for the ACP end-to-end run now says the harness identity is
-  asserted from `harness lookup: chain=…` / `reader session … harness=<image>(<pid>)` in
-  `reader.log`, instead of the `parent watchdog: watching …` line, which only ever reaches stderr
-  (`references/acp-test-process.md` §7.1). It also documents stopping `opencode-cli serve --service`
-  before the run, because a freshly written global entry is picked up by that always-on process and
-  makes `get_status.sessions` read 2.
+- `references/acp-test-process.md` matches what the server and driver actually produce. The
+  harness identity is asserted from `harness lookup: chain=…` / `reader session …
+  harness=<image>(<pid>)` in `reader.log`, not the `parent watchdog: watching …` line, which only
+  ever reaches stderr; `get_status.workspace_source` is `roots` for an ACP session (OpenCode's
+  private server answers `roots/list`), so the invariant is the workspace **path**, not the source
+  word; `sweep:` lines are writer-side, so their absence from `reader.log` is normal. The procedure
+  also stops telling a bare machine to run `install` first (`install` is `--install-only` and
+  writes no config or entry — `setup` provisions a fresh profile), documents stopping
+  `opencode-cli serve --service` before the run, and adds the gitignored project-scope
+  `<workspace>\.mcp.json` / `opencode.json` as a second source of a phantom `sessions: 2`.
 - The sidecar daemon can no longer leave a stale `daemon.json` behind after it exits. Windows
   refuses to delete a file another process is reading, and every reader polls that file, so the
   running daemon's shutdown silently failed to remove it while the polling reader kept answering

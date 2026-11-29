@@ -17,6 +17,10 @@ document hands the live session to a human-driven agent inside a GUI harness. Th
 human in the loop at all**: the host LLM spawns the harness as an ACP subprocess, drives it with
 JSON-RPC, and asserts on the tool payloads that come back.
 
+The procedure has two jobs when the machine is bare: **provision** (Stage 1) and **verify**
+(Stages 2-3). On a machine with no `~/.simple-ci/config.yaml` there is nothing to install into
+and no entry to launch, so the wizard — not `install` — is the first command (§5.1).
+
 **Driver:** [`tests/acp_probe.py`](../tests/acp_probe.py) — standard library only.
 **Reference:** [`opencode-acp-mode.md`](./opencode-acp-mode.md) — what ACP mode is and how it works.
 
@@ -71,6 +75,7 @@ connected".
 | Area | Verified by |
 |---|---|
 | Dependencies synced, uv tool environment installed, embedding service reachable | §4, §5 |
+| A bare machine is provisioned (config, service, entries) before verification | §5.1 (`setup` path) |
 | The tool environment actually serves MCP | §5 (SDK probe against the tool-env interpreter) |
 | The environment serves the checkout (editable flavour) | §5.4 (`uv-receipt.toml`) |
 | An ACP harness spawns the configured server from the session `cwd` | Stage 2 `workspace is the target` |
@@ -113,16 +118,16 @@ Three properties make the automation reliable:
 
 1. **The driver passes `mcpServers` on `session/new`. OpenCode 2.2.5 ignores it.** Measured on
    2026-11-21: with the configured `simple-code-indexer` entry present the harness logs
-   `mcp connected server=simple-code-indexer tools=3` and the run passes 23/23; with that entry
+   `mcp connected server=simple-code-indexer tools=3` and the run passes every check; with that entry
    removed (or renamed) the harness logs **no** `mcp connected` at all and the model falls back to
-   shell scripts — 10/23, `get_status returned a payload` FAIL. The session-injected server is
-   never started, so the **configured entry is what this procedure actually exercises**. That is
-   still a valid end-to-end test: it is the same launcher, the same tool environment, and the same
-   server. Do **not** mask the configured entry — doing so removes the only server the harness
+   shell scripts, losing `get_status returned a payload` and most of the rest. The session-injected
+   server is never started, so the **configured entry is what this procedure actually exercises**.
+   That is still a valid end-to-end test: it is the same launcher, the same tool environment, and the
+   same server. Do **not** mask the configured entry — doing so removes the only server the harness
    launches. Stage 6.2 verifies the entry is present and points at the tool environment, and the
-   driver now enforces it: for OpenCode it reads that entry before spawning the agent and exits 1
+   driver enforces it: for OpenCode it reads that entry before spawning the agent and exits 1
    with the rewrite command when it is missing or names another install (ISS-017), so a run can
-   no longer pass on ambient config or fail as a misleading 10/23.
+   no longer pass on ambient config or fail as an unexplained mass failure.
 2. **Tool results arrive as structured payloads** on `tool_call_update`
    (`content[].content.text`), not as prose. The driver parses those payloads and asserts on
    fields — the model's summary is irrelevant.
@@ -244,7 +249,25 @@ or the harness broke.
 ### 5.1 Sync the checkout and install the tool environment
 
 The checkout supplies the code; the uv tool environment is what the harness launches. Both steps
-are needed:
+are needed, but **which install command** runs first depends on the machine:
+
+**Fresh profile (no `~/.simple-ci/config.yaml`)** — run the wizard. It downloads or reuses the
+model, starts the embedding container, chooses the vector store, installs the uv tool environment,
+and writes the harness entries and the config. Nothing else creates those:
+
+```powershell
+$repo = (Get-Location).Path
+uv sync
+uv run simple-code-indexer setup --yes --model embeddinggemma2 --vector-store sqlite-vec `
+  --harnesses opencode,commandcode --harness-scope global
+```
+
+Expect `Installed (editable): <tool-env>`, one `harness:` line per client, and
+`Wrote ~/.simple-ci/config.yaml`. `--yes` takes the recommended default for every prompt it is not
+given a flag for, so the command above is fully unattended.
+
+**Already configured profile** — `install` re-links the checkout into the existing environment and
+repoints the recorded entries; it writes no config, no service and no new entry:
 
 ```powershell
 $repo = (Get-Location).Path
@@ -254,9 +277,10 @@ uv tool dir                                 # → <tool-dir>
 Join-Path (uv tool dir) 'simple-code-indexer'   # → <tool-env>
 ```
 
-`install` force-reinstalls an existing environment and repoints any harness entries recorded in
-`~/.simple-ci/config.yaml`; with no recorded entries it only creates the environment. It does not
-run the wizard, write config, or touch an index.
+`install` is `--install-only`: it force-reinstalls an existing environment and repoints the
+harnesses recorded in `~/.simple-ci/config.yaml`; with no recorded entries it only creates the
+environment. On a bare machine that leaves you with a tool environment and no entry for the
+harness to launch, which the driver then fails at the preflight — run `setup` instead.
 
 Editable is the default and the right choice here: a `.pth` points at `$repo`, so the code under
 test is the working tree and no reinstall is needed after an edit. Pass `--wheel` only when you
@@ -304,6 +328,7 @@ does **not** prove the entry the harness launches.
 | Tool environment exists | `Join-Path (uv tool dir) 'simple-code-indexer'` is a directory, `Scripts\pythonw.exe` present (Windows) / `bin/python` (POSIX) |
 | Flavour | `uv-receipt.toml` says `editable = "<repo>"` (§5.1) |
 | Workspace clean | `<repo>\.simple-ci\index.db` deleted (Stage 6.1), no `simple_code_indexer` process for it |
+| No stale project entry | no `<repo>\.mcp.json` / `<repo>\opencode.json` declaring this server (see below) |
 | No service reader | `opencode service status` reports `stopped`, or no `opencode-cli serve --service` process holds a session for this workspace (see below) |
 | Harness version | `opencode --version` (2.2.5+) and `opencode acp --help` |
 | Model reachable | one prompt answered in the TUI or via `opencode run` |
@@ -315,6 +340,26 @@ its own reader for the workspace — `get_status.sessions` then reads `2` and th
 stop` (verified 2026-11-26) removes it; ACP spawns a private per-process server and is unaffected.
 Confirm with `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like
 '*simple_code_indexer*' }` — only an idle writer daemon may answer.
+
+**Remove a stale project-scope entry too.** The same `sessions: 2` comes from a workspace file: a
+`.mcp.json` (Command Code) or `opencode.json` written by an earlier `--harness-scope project` run.
+Those are gitignored by design, so they survive a checkout and keep being read by the editor
+window that opened them — the host agent's own window then holds a second reader for the whole
+run. A global `setup --harnesses <name>` does **not** rewrite them (it writes the global file), so
+remove them by hand after backing them up:
+
+```powershell
+$repo = (Get-Location).Path
+Get-ChildItem $repo\.mcp.json, $repo\opencode.json -ErrorAction SilentlyContinue
+Copy-Item $repo\.mcp.json artifacts\mcp-json-backup-<timestamp>.json   # if present
+Remove-Item $repo\.mcp.json -Force
+```
+
+Verified 2026-11-29: a leftover `.mcp.json` pinned `--workspace <repo>` (and still carried the
+pre-ADR-024 `SIMPLE_CI_HARNESS` env), so its reader re-registered on every editor reload. Killing
+that process tree alone was not enough — the index was recreated within seconds. Removing the file
+and then deleting `.simple-ci\index.db*` and `.simple-ci\run\*` gave the clean floor Stage 6.1
+needs.
 
 ---
 
@@ -378,7 +423,9 @@ $entry | ConvertTo-Json -Depth 6
 The command array must be `<tool-env>\Scripts\pythonw.exe -m simple_code_indexer serve` with no
 workspace keys — that is exactly what the driver's preflight requires. If the entry is missing or
 stale, re-run `uv run simple-code-indexer setup --harnesses opencode` (it rewrites the clean entry)
-and restart the harness.
+and restart the harness. That rewrite reaches the **global** file; a leftover project-scope
+`<repo>\.mcp.json` / `<repo>\opencode.json` is a different file and has to be removed by hand
+(§5.4).
 
 Then run the driver against the same checkout. Omitting `--install` makes it resolve the tool
 environment from `uv tool dir`; pass `--install <tool-env>` only to point it somewhere else:
@@ -449,6 +496,7 @@ agent: C:\Users\...\opencode-cli.exe
 workspace: D:\Projects\Python\simple-code-indexer
 install: C:\Users\...\AppData\Roaming\uv\tools\simple-code-indexer
 tools: simple-code-indexer_get_status, simple-code-indexer_search_code, simple-code-indexer_symbol_lookup
+configured entry (global): C:\Users\...\.config\opencode\opencode.json -> ...\pythonw.exe -m simple_code_indexer serve
 [PASS] OpenCode configured entry launches this tool environment — C:\Users\...\.config\opencode\opencode.json: ...\pythonw.exe -m simple_code_indexer serve
 [PASS] ACP initialize — OpenCode 2.2.5
 [PASS] session created — ses_...
@@ -480,6 +528,13 @@ RESULT: PASS (24/24)
 
 The `install:` line must name the uv tool environment. If it names the checkout, `--install` was
 passed a repository path and the injected interpreter does not exist.
+
+The check name says *cwd inference* because the driver only asserts that `get_status.workspace`
+resolves to the session `cwd`. The **source** that produced it is not always `cwd`: OpenCode's ACP
+server answers the server's `roots/list` request with the session directory, so `reader.log` and
+`get_status.workspace_source` normally report `source=roots` during an ACP run (verified
+2026-11-26 and 2026-11-29). That is still a pass — the entry carries no pin, which is what the
+rule in §3 protects. `cwd` is what a terminal-launched server reports.
 
 If the configured entry is missing or names another install, the driver stops before spawning the
 agent and prints the remedy instead — no partial run, no model behaviour to interpret:
@@ -534,13 +589,23 @@ Assert, in the current session slice (from `starting (pid=...)` / `writer runtim
 - `serving on stdio (…, role=reader)`, plus `harness lookup: chain=…` and `reader session …`
   naming the harness — the harness must be the ACP process (`opencode-cli.exe`), not a GUI or the
   desktop `serve --service`;
+- `workspace=<the session cwd> (source=…)`; for an ACP run the source is normally `roots`, because
+  OpenCode's private server answers `roots/list` with the session directory (§6.4). What must hold
+  is the **path**, not the source word;
 - `tool=get_status`, `tool=symbol_lookup`, `tool=search_code` lines — one per call;
-- `sweep: checked=N indexed=… unchanged=…` with no `errors>0`;
 - `semantic search: N vector hit(s)` and `embed request ok`;
 - **no** `ERROR`/`CRITICAL` (a deliberate duplicate-server lock refusal is the one expected
   `ERROR`); a DEBUG-level traceback from `sidecar client disconnected` is normal when the harness
   kills the reader, because the control pipe closes without an `UNREGISTER`;
-- the writer side shows `sidecar client connected` / `session registered` /`disconnected`.
+- the writer side shows `sidecar client connected` / `session registered` / `disconnected`, and
+  the `sweep: checked=N indexed=… unchanged=…` line with no `errors>0`. **Sweeps are written by the
+  writer**, not the reader: with a 300 s interval and a 60-90 s run the slice can legitimately
+  contain none, so do not treat their absence from `reader.log` as a failure.
+
+There is **no** `parent watchdog: watching …` line in `reader.log`. That record is logged before
+`stdio_server()` opens, i.e. before the workspace is known and the file handler exists, so it only
+reaches **stderr** (`docs/NOTES.md`). Use `harness lookup: chain=…` and `reader session …
+harness=<image>(<pid>)` as the harness-identity evidence instead.
 
 ### 7.2 Sidecar identity
 
@@ -636,9 +701,10 @@ Test-Path "$repo\.simple-ci\run\daemon.json"
 
 Expected: `$left` is empty, `writer.log` ends with `no sidecar sessions for … shutting down`,
 `vector store flushed`, `workspace lock released`, `sidecar stopped`, and `daemon.json` is gone.
-If a reader survives, read its `parent watchdog: watching …` line first — the ACP process is the
-watched parent, so a survivor means the watchdog did not act or the process was orphaned. Stop it
-with the human's consent and file a lifecycle issue.
+If a reader survives, check its `harness lookup: chain=…` line and compare the process tree first —
+the ACP process is the watched parent, so a survivor means the watchdog did not act or the process
+was orphaned. (There is no `parent watchdog: watching …` record in `reader.log`; it goes to stderr,
+§7.1.) Then stop it with the human's consent and file a lifecycle issue.
 
 ### 8.2 Stop leftovers from a failed run
 
@@ -733,8 +799,8 @@ Both harnesses drive this repository's server correctly:
 
 | Harness | Result | Tool naming | Permission prompts |
 |---|---|---|---|
-| OpenCode 2.2.5 | 24/24 PASS (23 checks + the configured-entry preflight) | `simple-code-indexer_get_status` | 0 observed |
-| Command Code 1.89.1 | 23/23 PASS | `mcp__simple-code-indexer__get_status` | 7 observed (one per call) |
+| OpenCode 2.2.5 | 24/24 PASS (23 checks + the configured-entry preflight), last verified 2026-11-29 | `simple-code-indexer_get_status` | 0 observed |
+| Command Code 1.89.1 | 23/23 PASS (measured before the preflight check existed) | `mcp__simple-code-indexer__get_status` | 7 observed (one per call) |
 
 The driver infers the tool-name format from the agent name; pass `--tool-format` if you wrap the
 binary under a different name. Permission prompts are answered `allow_once` and counted, never
@@ -746,7 +812,7 @@ asserted on.
 
 | Symptom | Likely cause | Action |
 |---|---|---|
-| `could not resolve 'uv tool dir'` / `<tool-env> is missing` | uv absent, or the tool environment was never installed | `uv run simple-code-indexer install`, then re-check `uv tool dir` |
+| `could not resolve 'uv tool dir'` / `<tool-env> is missing` | uv absent, or the tool environment was never installed | `uv run simple-code-indexer setup` on a bare machine (or `install` when a config already exists), then re-check `uv tool dir` |
 | `agent exited (rc=…) during initialize` | Invalid flag for `acp` (e.g. `--auto`), or broken install | Run `<agent> acp --help`; drop unsupported flags |
 | `initialize` never returns; child is alive | Client not draining stderr impatience aside, this is usually a wedged agent | Check the stderr tail the probe prints; try `--agent-args '["--print-logs","acp"]'` |
 | `session created` fails with invalid params | Relative `cwd` | Pass an absolute path |
@@ -754,7 +820,7 @@ asserted on.
 | `files_indexed` never rises | Watcher not running, wrong workspace, or index error | Compare `workspace` with `cwd`; grep the reader log for `failed to index` |
 | Semantic check fails twice but rows exist | Vectors still being written | `pending_embeddings`/`vectors_indexed`; the driver retries once after 12 s |
 | Semantic check fails with `ready: false` | Embedding endpoint down or wrong model/dim | `tests/service_probe.py`, container logs, `embed_ok` lines |
-| `sessions: 2` | A second reader on the same workspace | Look for a stale extra entry or a leftover process; the driver injects under the canonical name |
+| `sessions: 2` | A second reader on the same workspace: the desktop `serve --service`, or a project-scope `<repo>\.mcp.json` / `<repo>\opencode.json` read by an open editor window | `opencode service stop`; remove the workspace file (§5.4), then delete `.simple-ci` and re-run. Killing the process alone is not enough — the client respawns it |
 | `configured entry launches this tool environment` FAIL | The harness's `simple-code-indexer` entry is missing, names another install, or still uses the deleted checkout copy | Run `uv run simple-code-indexer setup --harnesses <name>`, restart the harness, and re-run; the driver refuses to spawn the agent until the entry launches `<tool-env>` |
 | Tool never appears for the model | The configured entry is missing or stale, or `--install` named the checkout instead of the tool environment | Look for `mcp connected … tools=3` in `opencode.log`; verify the entry in §6.2; run §5.3 |
 | No `mcp connected` line and the model shells out instead | The configured `simple-code-indexer` entry was removed or renamed — OpenCode 2.2.5 does not use the session-injected server | Restore/recreate the entry (`setup --harnesses opencode`) and re-run |
@@ -827,16 +893,21 @@ Written at the end of **every** run in Stage 4 (§8.3); this is the template.
 
 - [ ] Harness confirmed: `<agent> --version` and `<agent> acp --help` succeed.
 - [ ] A model is usable (`opencode models`, or a pinned `--model`).
-- [ ] `uv sync` ran and `uv run simple-code-indexer install` created (or refreshed) the tool
+- [ ] On a fresh profile, `setup` provisioned the config, the embedding service and the harness
+      entries; on a configured profile, `uv run simple-code-indexer install` refreshed the tool
       environment.
 - [ ] `uv-receipt.toml` shows `editable = "<repo>"` (or the report states that a wheel was tested).
+- [ ] No stale project-scope entry (`<repo>\.mcp.json` / `<workspace>\opencode.json`) and no
+      `serve --service` reader holds this workspace before the run (`sessions` must be 1, not 2).
 - [ ] The existing index was deleted and the reindex gate printed `files_indexed=N`,
       `pending_embeddings=0`, and `PROBE OK` using `<tool-env>\Scripts\pythonw.exe -m
       simple_code_indexer serve`.
 - [ ] `tests/service_probe.py` passed; `tests/acp_probe.py $repo` (tool environment resolved from
       `uv tool dir`) printed `RESULT: PASS`.
-- [ ] Server session slice shows `serving on stdio`, the watchdog on the ACP process, `tool=` per
-      call, the sweep summary, and no unexpected errors.
+- [ ] Server session slice shows `serving on stdio`, `harness lookup: chain=…` / `reader session …
+      harness=<image>(<pid>)` naming the ACP process, `tool=` per call, the semantic-search line,
+      and no unexpected errors (the `parent watchdog: watching …` line goes to stderr, not
+      `reader.log`).
 - [ ] `daemon.json` names one writer for the workspace; `sessions` returned to 0.
 - [ ] The writer daemon's command line resolves the checkout (editable) or the tool environment
       (wheel) — never `%APPDATA%\simple-code-indexer`.
@@ -1028,10 +1099,26 @@ keep them in mind when a run looks flaky.
 - **`cmdc` is usually on `PATH` before OpenCode is.** The driver prefers OpenCode explicitly;
   otherwise a run silently exercises Command Code.
 - **OpenCode 2.2.5 ignores `session/new.mcpServers`.** The configured `simple-code-indexer` entry
-  is what launches. Measured 2026-11-21: entry present → `mcp connected … tools=3`, 23/23 PASS;
-  entry removed or renamed → no `mcp connected`, model falls back to shell scripts, 10/23
-  (`get_status returned a payload` FAIL). Keep the configured entry; it launches the same tool
-  environment the driver would inject.
+  is what launches. Measured 2026-11-21: entry present → `mcp connected … tools=3`, every check
+  passed; entry removed or renamed → no `mcp connected`, model falls back to shell scripts, and
+  `get_status returned a payload` plus most of the dependent checks FAIL. Keep the configured
+  entry; it launches the same tool environment the driver would inject.
+- **An ACP run resolves the workspace through `roots`, not `cwd`.** OpenCode's private server
+  answers the server's `roots/list` request with the session directory, so `reader.log` and
+  `get_status.workspace_source` report `source=roots` (verified 2026-11-26 and 2026-11-29). The
+  workspace is still the session `cwd` and the entry still carries no pin; assert on the **path**,
+  never on the source word.
+- **A workspace file can add a reader even when the global entry is clean.** A gitignored
+  `<repo>\.mcp.json` (Command Code) or `<repo>\opencode.json` left by an earlier project-scope
+  setup is read by the editor window independently of the global entry, and the host agent's own
+  reader then makes `sessions: 2`. Killing the process is not enough — the editor respawns it, and
+  the index is rebuilt within seconds. Remove the file (§5.4) before deleting `.simple-ci`.
+- **The `parent watchdog: watching …` line is not in `reader.log`.** It is emitted before
+  `stdio_server()` opens, i.e. before the file handler exists, so it only reaches stderr. The
+  harness identity in `reader.log` is `harness lookup: chain=…` plus `reader session …
+  harness=<image>(<pid>)`.
+- **Sweep lines belong to the writer.** `sweep: checked=…` is written by the writer's index thread,
+  not the reader; a short ACP run with a 300 s interval may contain no sweep line at all.
 - **A differently-named injected server adds a reader.** Injecting `simple-code-indexer-test`
   beside the configured `simple-code-indexer` produced `sessions: 2`. The driver always uses the
   canonical name.
