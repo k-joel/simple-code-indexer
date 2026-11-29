@@ -57,7 +57,7 @@ import logging
 import os
 import re
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
@@ -101,6 +101,29 @@ class Scope:
 
     GLOBAL = "global"
     PROJECT = "project"
+
+    @staticmethod
+    def parse(value: str) -> tuple[str, ...]:
+        """A stored scope string as the scopes it names.
+
+        The `setup.harnesses` `scope` field holds the union of the scopes a
+        harness was installed at (`"global"`, `"project"` or
+        `"global,project"`). Unknown tokens are dropped and a missing or empty
+        value means global (records written before project scope existed).
+        """
+        found = [part.strip() for part in value.split(",")]
+        scopes = tuple(
+            scope for scope in (Scope.GLOBAL, Scope.PROJECT) if scope in found
+        )
+        return scopes or (Scope.GLOBAL,)
+
+    @staticmethod
+    def format(scopes: Iterable[str]) -> str:
+        """Scopes as the canonical stored union (`"global,project"`)."""
+        wanted = set(scopes)
+        return ",".join(
+            scope for scope in (Scope.GLOBAL, Scope.PROJECT) if scope in wanted
+        )
 
 
 RUNTIME_ENV = "SIMPLE_CI_HARNESS"
@@ -561,8 +584,31 @@ def _build_remove(module: ModuleType, path: Path, fmt: str) -> RemoveFn:
     root_key = getattr(module, "ROOT_KEY", None)
     if not isinstance(root_key, str) or not root_key:
         raise ValueError("ROOT_KEY is required for JSON and YAML harness plugins")
+    keys = [root_key]
+    cli_root = getattr(module, "CLI_ROOT_KEY", None)
+    if isinstance(cli_root, str) and cli_root and cli_root not in keys:
+        keys.append(cli_root)
     remove = _yaml.remove if fmt == "yaml" else _json.remove
-    return lambda existing, *, name: remove(existing, root_key=root_key, name=name)
+
+    def _remove(existing: str, *, name: str) -> str | None:
+        """Strip `name` from every root the plugin writes under.
+
+        A CLI-written entry lives under `CLI_ROOT_KEY` (Cursor's profile
+        settings file uses `mcp.servers`), so removing only `ROOT_KEY` would
+        leave it behind.
+        """
+        result: str | None = None
+        current = existing
+        for key in keys:
+            if not current:
+                break
+            stripped = remove(current, root_key=key, name=name)
+            if stripped is not None:
+                result = stripped
+                current = stripped
+        return result
+
+    return _remove
 
 
 def _default_entry(command: list[str], env: dict[str, str]) -> dict[str, Any]:

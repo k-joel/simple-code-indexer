@@ -1,8 +1,9 @@
 """Uninstall: reverse a setup run from the record the wizard wrote.
 
-`~/.simple-ci/config.yaml` keeps every harness config that received the
-`simple-code-indexer` entry. Removal is record-driven: a harness whose config was
-never recorded stays untouched.
+`~/.simple-ci/config.yaml` keeps a `setup.harnesses` row (`name` + `scope`) for
+every installed MCP. Removal is record-driven: a harness whose config was never
+recorded stays untouched. The rows carry no paths (ADR-015), so the entry files
+are re-derived from the plugin at removal time.
 
 The workspace is never touched — `<project>/.simple-ci/` (index and vectors) is
 per-workspace state the server manages, not part of the install.
@@ -18,8 +19,8 @@ from pathlib import Path
 
 from simple_code_indexer import configfile
 from simple_code_indexer.errors import ConfigError
-from simple_code_indexer.harnesses import Scope, load_harnesses
-from simple_code_indexer.setup_wizard import install, provision, write
+from simple_code_indexer.harnesses import HarnessSpec, Scope, load_harnesses
+from simple_code_indexer.setup_wizard import entries, install, provision
 from simple_code_indexer.setup_wizard.prompts import Prompter
 from simple_code_indexer.setup_wizard.provision import Runner
 
@@ -31,13 +32,12 @@ DEFAULT_SERVER_NAME = "simple-code-indexer"
 @dataclass(frozen=True, slots=True)
 class HarnessRecord:
     name: str
-    config: Path
-    scope: str = Scope.GLOBAL
-    workspace: Path | None = None
-    """The pinned workspace for a project-scope record (ADR-022).
+    scopes: tuple[str, ...]
+    """The scopes this harness was installed at (the stored union, `Scope`).
 
-    ``None`` for records written before project scope existed, and for global
-    entries, which never carry a pin.
+    The record keeps no paths: entry locations are derived from the plugin at
+    removal time (ADR-015), and a project entry is only reachable from the
+    workspace it lives in.
     """
 
 
@@ -62,23 +62,11 @@ def read_record(config_path: Path) -> InstallRecord:
             if not isinstance(item, dict):
                 continue
             name = item.get("name")
-            config = item.get("config")
-            if isinstance(name, str) and isinstance(config, str) and name and config:
-                raw_scope = item.get("scope")
-                scope = (
-                    raw_scope
-                    if raw_scope in {Scope.GLOBAL, Scope.PROJECT}
-                    else Scope.GLOBAL
-                )
-                raw_workspace = item.get("workspace")
-                workspace = (
-                    Path(raw_workspace).expanduser()
-                    if isinstance(raw_workspace, str) and raw_workspace
-                    else None
-                )
-                harnesses.append(
-                    HarnessRecord(name, Path(config).expanduser(), scope, workspace)
-                )
+            if not (isinstance(name, str) and name):
+                continue
+            raw_scope = item.get("scope")
+            scopes = Scope.parse(raw_scope if isinstance(raw_scope, str) else "")
+            harnesses.append(HarnessRecord(name, scopes))
     return InstallRecord(tuple(harnesses))
 
 
@@ -198,12 +186,15 @@ class Uninstaller:
         plan: list[str] = []
         specs = {spec.name: spec for spec in load_harnesses()}
         for item in record.harnesses:
-            if item.name not in specs:
+            spec = specs.get(item.name)
+            if spec is None:
                 plan.append(
-                    f"{item.name}: harness plugin not found; leaving {item.config} alone"
+                    f"{item.name}: harness plugin not found; "
+                    "its entries cannot be located"
                 )
-            elif item.config.is_file():
-                plan.append(f"remove the MCP entry from {item.config} ({item.name})")
+                continue
+            for target in self._entry_files(spec, item):
+                plan.append(f"remove the MCP entry from {target} ({item.name})")
         if compose_file.is_file():
             plan.append(f"stop the compose services from {compose_file}")
         tool_root = install.tool_env_root(self.runner)
@@ -228,6 +219,15 @@ class Uninstaller:
 
     # -- steps -----------------------------------------------------------
 
+    def _entry_files(self, spec: HarnessSpec, item: HarnessRecord) -> list[Path]:
+        """The recorded entry's files, re-derived from the plugin (ADR-015)."""
+        paths: list[Path] = []
+        for scope in item.scopes:
+            for target in entries.entry_targets(spec, scope, Path.cwd(), self.home):
+                if entries.holds_entry(spec, target, self.server_name):
+                    paths.append(target)
+        return paths
+
     def _remove_harnesses(self, record: InstallRecord) -> int:
         """Remove the recorded entries; returns how many edits failed."""
         failures = 0
@@ -236,26 +236,30 @@ class Uninstaller:
             spec = specs.get(item.name)
             if spec is None:
                 self.prompts.say(
-                    f"{item.name}: harness plugin not found; leaving {item.config} alone."
+                    f"{item.name}: harness plugin not found; "
+                    "its entries cannot be located."
                 )
                 continue
-            target = item.config
-            if not target.is_file():
-                self.prompts.say(f"{item.name}: {target} is gone already.")
-                continue
-            try:
-                removed = write.remove(spec, target, self.server_name)
-            except (TypeError, ValueError, OSError) as exc:
-                self.prompts.say(f"Could not update {target}: {exc}")
-                self._failures += 1
-                failures += 1
-                continue
-            write.remove_backups(target)
-            if not removed:
-                self.prompts.say(f"No MCP entry in {target}")
-                continue
-            install.prune_empty_dirs(target.parent, stop=self.home)
-            self.prompts.say(f"Removed the MCP entry from {target}")
+            for scope in item.scopes:
+                outcomes = entries.remove_everywhere(
+                    spec,
+                    scope=scope,
+                    workspace=Path.cwd(),
+                    home=self.home,
+                    server_name=self.server_name,
+                    runner=self.runner,
+                    dry_run=self.dry_run,
+                    say=self.prompts.say,
+                )
+                if not outcomes:
+                    self.prompts.say(f"{item.name}: no entry to remove ({scope}).")
+                for outcome in outcomes:
+                    if not outcome.wrote:
+                        self._failures += 1
+                        failures += 1
+                    elif outcome.path is not None:
+                        install.prune_empty_dirs(outcome.path.parent, stop=self.home)
+                    self.prompts.say(f"{item.name}: {outcome.detail}")
         return failures
 
     def _compose_down(self, compose_file: Path) -> None:

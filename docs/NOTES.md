@@ -216,9 +216,9 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
   merge.
 - 2026-11-23: **A project config is machine-specific by design**: the pin is an absolute path, so the wizard
   offers `.gitignore` (via `ignore.IgnoreRules`, so its verdict matches the indexer's) for the config
-  file and `.simple-ci/`. Never commit one. `setup.harnesses` records `scope`/`workspace`, which is
-  what lets `--install-only` repoint the same file with the same pin; records written before ADR-022
-  have no `scope` and are treated as `global`.
+  file and `.simple-ci/`. Never commit one. `setup.harnesses` records `name`/`scope` (ADR-029) — the
+  union of installed scopes, never a path — so `--install-only` re-derives the file from the plugin and
+  preserves the pin read from the entry itself; a row without `scope` is treated as `global`.
 - 2026-11-20: **Workspace resolution waits for the MCP handshake (ADR-018)**: `server.ServerState` calls
   `load_settings()` from the `notifications/initialized` handler (first `tools/*` call as a
   fallback), because `roots/list` is a server-initiated request and the SDK parks the read loop
@@ -229,6 +229,16 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
   handshake never starts a writer/reader. `SIMPLE_CI_ROOTS_TIMEOUT_S` (default `1`, `0` disables)
   bounds the roots probe. The Command Code VS Code extension advertises `roots` but never answers,
   so its sessions pay that timeout once and then fall through to `harness:commandcode`.
+- 2026-11-28: **The install record carries no paths (ADR-029)**: `setup.harnesses` rows are
+  `name` + `scope` (`"global"`, `"project"`, `"global,project"`), and every entry location is derived
+  from `harnesses/<name>.py` at use time. Legacy rows with `config`/`workspace` are ignored on load and
+  stripped on the next write — do not "restore" them: the global config must hold no local state
+  (ADR-015, third incident). Pruning an undetected harness removes its entries **before** dropping the
+  row, because the row can never be cleaned again; the known leftovers the prune must reach are
+  Cursor's CLI-written `%APPDATA%/Cursor/User/settings.json` (`mcp.servers`, outside `~/.cursor`) and
+  `~/.claude.json` (sibling of the `~/.claude` detection dir). Plugin `remove` therefore strips both
+  `ROOT_KEY` and `CLI_ROOT_KEY`, and `entries.holds_entry` uses `spec.remove` as its presence oracle.
+  A project row only reaches the workspace the cleanup command runs in — accepted cost of ADR-015.
 - 2026-11-28: **`SIMPLE_CI_HARNESS` is read, but nothing writes it (ADR-024)**: `harnesses.discover_workspace` falls back to `os.environ.get(RUNTIME_ENV)` when `--harness` is absent, so a hand-written or pre-ADR-024 entry keeps resolving; the flag always wins. It is a permanent debug surface, not leftover migration code — deleting the read would silently strand such an entry, and `tests/test_harnesses.py` pins both paths.
 - 2026-11-28: **The `--harness` marker is optional at runtime**: `~/.commandcode/mcp.json` keeps its old entry
   until `simple-code-indexer setup --harnesses commandcode` rewrites it. An entry without the marker
@@ -257,7 +267,10 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
 - 2026-11-10: **Benchmark state**: `tests/retrieval_bench.py` must run in a fresh process per model/backend (FAISS and embed module globals leak otherwise). It writes a temp `SIMPLE_CI_CONFIG` and sets `WORKSPACE_ROOT`; `--local-path DIR` sets `INDEX_DB`/`FAISS_PATH` into `DIR` **after** the env overrides are cleared and re-derives the Qdrant collection from `DIR` too, so a run never touches a live workspace index or collection — `tests/bench_matrix.py` passes a per-run scratch folder under `artifacts/bench/<timestamp>/local/`, so every run gets its own collection. `QDRANT_COLLECTION` is still cleared with the other env overrides and cannot pin a collection; isolation comes from `--local-path`. `--reset` deletes `index.db*`, `vectors.faiss` (FAISS) or the derived Qdrant collection, and warns when it is about to hit `<workspace>/.simple-ci/index.db` because no `--local-path` was given. Existing embed containers both map host `8080`, so `tests/bench_matrix.py` stops the other one before starting the target. Reports land in `artifacts/`, which is `.gitignore`d and therefore no longer indexed.
 - 2026-11-10: **Long benchmark runs need a background shell**: this harness caps a single `shell_command` at 10 minutes. Use `run_in_background=true` + `shell_output`/`shell_tasks` for the Nomic download and multi-model matrices.
 - 2026-11-10: **Redirected home for live setup tests**: set `USERPROFILE`, `HOME`, `APPDATA`, and `LOCALAPPDATA` for the child process. `Path.home()` follows `USERPROFILE` on Windows. **A non-dry-run `setup` or `uninstall` is machine-wide**: it writes/removes the global config, the uv tool environment, harness configs and `~/.simple-ci/`, so never exercise one against a real profile — redirect `HOME`/`USERPROFILE`/`APPDATA`/`LOCALAPPDATA` first. There is no scoping flag for this any more.
-- 2026-11-21: **Uninstall is record-driven**: `setup.harnesses` (`{name, config}`) in the global config is the only source. Unrecorded harnesses are deliberately not scanned, so deleting `config.yaml` by hand leaves their entries behind. Removal is idempotent and also deletes the `<config>.bak.<YYYYmmdd-HHMMSS>` backups `write.install` created, then prunes emptied parent dirs up to home (`install.prune_empty_dirs`). It removes the uv tool environment with `uv tool uninstall` — except on Windows when the running command is that environment, where it defers and prints the command for after the process exits (ISS-001); it never touches a source checkout or any directory it did not create.
+- 2026-11-21: **Uninstall is record-driven**: `setup.harnesses` (`{name, scope}`, ADR-029) in the global
+  config is the only source; the entry files are re-derived from the plugin at every recorded scope
+  (its config candidates plus the client CLI's own file). Unrecorded harnesses are deliberately not
+  scanned, so deleting `config.yaml` by hand leaves their entries behind. Removal is idempotent and also deletes the `<config>.bak.<YYYYmmdd-HHMMSS>` backups `write.install` created, then prunes emptied parent dirs up to home (`install.prune_empty_dirs`). It removes the uv tool environment with `uv tool uninstall` — except on Windows when the running command is that environment, where it defers and prints the command for after the process exits (ISS-001); it never touches a source checkout or any directory it did not create.
 - 2026-11-10: **Removing a harness entry re-serializes JSON**: the same caveat as install — OpenCode `.jsonc` comments are lost on rewrite. Codex TOML removal only strips the `# >>> simple-code-indexer >>>` marker block, so the rest of the file (comments included) is untouched.
 - 2026-11-10: **Uninstall compose cleanup only touches our compose file**: `docker compose -f ~/.simple-ci/docker/docker-compose.yml down --remove-orphans`, fail-soft when Docker is down. Externally managed containers and `--embedding-url` endpoints stay; workspace `<project>/.simple-ci/` indexes are never deleted.
 - 2026-11-10: **A failed harness edit keeps `config.yaml`**: the record is needed to retry, so uninstall does not delete the config when any `write.remove` failed (exit code 1) — fix the malformed harness config and re-run. A compose failure is fail-soft and still deletes the config. On Windows a uv tool environment whose interpreter is in use by a running harness cannot be fully removed; close the harness and re-run.

@@ -131,9 +131,10 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
   extension-only and GUI clients are still offered. The menu says which signal won —
   `— detected: cursor --version` versus `— detected: config dir .cursor`. A config directory left
   behind by an uninstall no longer counts as the only evidence.
-- **The harness menu prefills from the last answered selection** (ADR-026). A re-run preselects
-  exactly what `setup.harnesses` recorded instead of re-detecting, so a client that was deliberately
-  left out stays out. Two shortcut rows, "Select all detected" and "Unselect all", lead the
+- **The harness menu prefills from the saved selection** (ADR-026, amended by ADR-029). A re-run
+  preselects what `setup.harnesses` recorded **and** detection still confirms — a recorded client
+  that is no longer installed is pruned from the record (its reachable entries are removed first)
+  instead of being offered again. Two shortcut rows, "Select all detected" and "Unselect all", lead the
   checkbox; the non-interactive prompt accepts `all-detected` and `none`. `--harnesses` with no
   value prints a read-only table of every harness, how it was detected, and its config path and
   scope.
@@ -271,6 +272,17 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
 
 ### Changed
 
+- **BREAKING:** **`setup.harnesses` rows are `name` + `scope` only** (ADR-029). The global config no
+  longer records entry paths or workspace pins — `config`/`workspace` fields are ignored on load and
+  stripped on the next write — and uninstall / `--install-only` re-derive the entry files from the
+  harness plugin. `scope` stores the union of installed scopes (`"global"`, `"project"`,
+  `"global,project"`), and re-running setup at a different scope keeps the other scope's entry until
+  the harness is deselected (previously the old entry was removed and its record dropped).
+- **Setup validates the record against detection** (ADR-029). A recorded harness that is no longer
+  installed is pruned — its entries are removed first wherever they can still be reached — and the
+  menu preselects only harnesses that are both recorded and detected. A first run preselects
+  nothing (the "Select all detected" row covers it); this supersedes ADR-026's "the recorded
+  selection wins outright".
 - Project docs refreshed to the standard layout: every doc in `docs/` embeds its maintenance guide, ADR and RUN entries carry dated headings, NOTES entries are date-stamped, and stale `docs/ARCH_ISSUES.md` references now point at `docs/TECH_DEBT.md`.
 - **Generated harness entries carry arguments, never environment variables** (ADR-024). Command
   Code's entry no longer injects `SIMPLE_CI_HARNESS`; it passes `serve --harness commandcode`.
@@ -312,8 +324,9 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
 - MiMoCode's project config now prefers an existing `.mimocode/mimocode.jsonc`, and OpenCode's
   project config also considers `.opencode/opencode.json(c)`; Windsurf/Devin gets its gitignored
   `.devin/mcp_config.local.json` as a fallback.
-- `setup.harnesses` records `scope` and `workspace` per entry, so `--install-only` repoints the same
-  file with the same pin and a deselected harness is removed from the scope it was written in.
+- `setup.harnesses` records `name` and `scope` per entry (the union of installed scopes), so
+  `--install-only` re-derives the entry's file from the plugin and preserves the pin the entry
+  carries, and a deselected harness is removed at every recorded scope.
 - `setup` asks the periodic-sweep question (and its interval) as part of the global settings,
   directly after the embedding model and vector store, instead of after the harness selection.
   The prompt order is now: embedding model → vector store → sweep → harness entries
@@ -489,6 +502,9 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
 
 ### Fixed
 
+- A Cursor entry written by `cursor --add-mcp` is now removed correctly: plugin removal strips the
+  entry under the CLI root key (`mcp.servers` in the profile settings file) as well as the config
+  root key, so a CLI-written entry no longer survives uninstall and record pruning.
 - **An index database with no `meta.vector_backend` row is invalidated and re-embedded** instead of
   being assumed Qdrant-bound from leftover `qdrant_url`/`qdrant_collection` rows. Such a database can
   no longer be accepted as an unchanged binding, so the next start rebuilds it once.

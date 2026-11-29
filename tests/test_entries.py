@@ -531,3 +531,85 @@ def test_a_dry_run_never_touches_the_cli_target(tmp_path: Path) -> None:
     assert outcome.detail.startswith("Would run: cursor --add-mcp")
     assert runner.calls == []
     assert not settings.exists()
+
+
+def test_entry_targets_put_the_cli_file_first_and_deduplicate(tmp_path: Path) -> None:
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+
+    targets = entries.entry_targets(_spec("cursor"), Scope.GLOBAL, workspace, home)
+
+    assert (
+        targets[0] == home / "AppData" / "Roaming" / "Cursor" / "User" / "settings.json"
+    )
+    assert home / ".cursor" / "mcp.json" in targets
+    assert len({path.resolve() for path in targets}) == len(targets)
+
+
+def test_pinned_workspace_reads_the_pin_in_both_spellings() -> None:
+    assert entries.pinned_workspace(["serve", "--workspace", "/p"]) == "/p"
+    assert entries.pinned_workspace(["serve", "--workspace=/p"]) == "/p"
+    assert entries.pinned_workspace(["serve"]) is None
+
+
+def test_entry_pin_keeps_the_project_pin(tmp_path: Path) -> None:
+    workspace = tmp_path / "project"
+    (workspace / ".cursor").mkdir(parents=True)
+    target = workspace / ".cursor" / "mcp.json"
+    target.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    SERVER: {
+                        "command": "python",
+                        "args": [
+                            "-m",
+                            "simple_code_indexer",
+                            "serve",
+                            "--workspace",
+                            str(workspace),
+                        ],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert entries.entry_pin(_spec("cursor"), target, SERVER) == str(workspace)
+
+
+def test_remove_everywhere_strips_the_cli_written_entry(tmp_path: Path) -> None:
+    """The CLI's file stores the entry under `mcp.servers`; removal must see it."""
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    settings = home / "AppData" / "Roaming" / "Cursor" / "User" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(
+        json.dumps(
+            {
+                "mcp": {"servers": {SERVER: {"command": "old"}}},
+                "editor.fontSize": 14,
+            }
+        ),
+        encoding="utf-8",
+    )
+    _said, say = _messages()
+
+    outcomes = entries.remove_everywhere(
+        _spec("cursor"),
+        scope=Scope.GLOBAL,
+        workspace=workspace,
+        home=home,
+        server_name=SERVER,
+        runner=RecordingRunner(),
+        dry_run=False,
+        say=say,
+    )
+
+    assert outcomes and all(outcome.wrote for outcome in outcomes)
+    assert json.loads(settings.read_text(encoding="utf-8")) == {"editor.fontSize": 14}

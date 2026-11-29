@@ -1307,12 +1307,18 @@ The setup wizard:
   home directory always means global) or `project`, which writes the client's
   project config file and pins it (ADR-022). It then records
   `setup.install_kind` (`editable`/`wheel`) / `setup.tool_env` plus
-  `setup.harnesses` with `name` / `config` / `scope` / `workspace`;
+  `setup.harnesses` rows of `name` / `scope` — the union of installed scopes
+  (`"global"`, `"project"`, `"global,project"`), never a path (ADR-029). The
+  record is validated against detection on every run: an undetected harness is
+  pruned after its reachable entries are removed, and the menu preselects only
+  recorded ∩ detected;
 - offers to add a project config file and `.simple-ci/` to `.gitignore`
   (`--gitignore` / `--no-gitignore`), only inside a git repository;
-- supports `--install-only` (install + repoint the recorded entries, same files and
-  same pins) and record-driven `--uninstall` (harness entries, uv tool
-  environment, config, docker assets, model cache; never workspace indexes).
+- supports `--install-only` (install + repoint the recorded entries in place,
+  preserving each project entry's pin from the entry itself) and record-driven
+  `--uninstall` (harness entries at every recorded scope, derived from the
+  plugin, plus the uv tool environment, config, docker assets, model cache;
+  never workspace indexes).
 
 Harness launch commands preserve the harness cwd and are the same for both install
 flavours: the uv tool environment's `bin/python -m simple_code_indexer serve` on

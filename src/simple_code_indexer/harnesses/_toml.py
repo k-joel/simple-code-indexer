@@ -7,10 +7,32 @@ block and replace it wholesale. Everything outside the markers is untouched.
 from __future__ import annotations
 
 import json
+import tomllib
+from typing import Any
 
 _BEGIN = "# >>> simple-code-indexer >>>"
 _END = "# <<< simple-code-indexer <<<"
 STARTUP_TIMEOUT_SEC = 120
+
+
+def read(existing: str, *, name: str) -> dict[str, Any] | None:
+    """The marker block's entry dict, or None when there is no block.
+
+    Lets a repin read the entry's existing launch command (and its workspace
+    pin) without a root key. The block is ours alone, so `name` only selects
+    the table inside it.
+    """
+    if _BEGIN not in existing or _END not in existing:
+        return None
+    _, _, rest = existing.partition(_BEGIN)
+    block, _, _ = rest.partition(_END)
+    try:
+        document = tomllib.loads(block)
+    except ValueError:
+        return None
+    servers = document.get("mcp_servers")
+    entry = servers.get(name) if isinstance(servers, dict) else None
+    return entry if isinstance(entry, dict) else None
 
 
 def upsert(

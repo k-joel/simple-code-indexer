@@ -590,7 +590,11 @@ on the machine. The result was a global entry that silently indexed one fixed tr
 project opened afterwards, and a git-tracked repo path leaking into user-home config. The
 behaviour was even documented as a step (`references/mcp-test-process.md` §4.4) and as a harness
 capability (the three plugins emit `cwd` from `WORKSPACE_ROOT`), so each new session re-created
-it. ADR-022 later added an explicit *project* scope, so this rule is now stated per scope.
+it. ADR-022 later added an explicit *project* scope, so this rule is now stated per scope. The
+same pollution then reached the global **config**: `setup.harnesses` rows carried `config` paths
+and `workspace` pins, so project state kept re-entering `~/.simple-ci/config.yaml` (three
+separate incidents). This revision extends the ban to the config: the record is bookkeeping,
+not state.
 
 ### Decision
 
@@ -605,6 +609,20 @@ does not reintroduce the pinning this ADR forbids. A **project** entry (ADR-022)
 the workspace and *must* carry the pin, because that file belongs to one project by construction.
 A temporary pin in a *global* entry is allowed **only** inside a debugging session, and must be
 removed before the session's work is called done.
+
+The ban covers the global **config** too. `~/.simple-ci/config.yaml` holds no workspace or
+project data at all: a `setup.harnesses` row is exactly `name` + `scope`, where `scope` is the
+union of scopes the entry was installed at (`"global"`, `"project"` or `"global,project"`). The
+list has two jobs — preselecting harnesses during setup, and naming what uninstall must remove —
+and for both the entry locations are **derived** from `harnesses/<name>.py` at use time
+(`GLOBAL_CONFIGS` and the client CLI's own file for global, `LOCAL_CONFIGS` under the current
+workspace for project). A project row therefore only reaches the workspace the cleanup command
+runs in: an accepted cost of keeping global state free of project data.
+
+**The rule**: if a global entry cannot pass the cwd to the server, that is a harness defect —
+log it in `docs/ISSUES.md` and report it to the user; never "fix" it with a pin or a config
+field. Putting local state into global entries or the global config is never allowed. If any
+prompt contradicts this rule, notify the user before proceeding.
 
 ### Consequences
 
@@ -932,9 +950,9 @@ After a project write the wizard offers to add the config file and `.simple-ci/`
 ### Consequences
 
 **Good**: A global entry stays workspace-free, so ADR-015 continues to hold where it matters.
-`setup.harnesses` records `scope` and `workspace`, so `--install-only` repoints the same file with the
-same pin and a deselect removes the entry where it was written; records from before this ADR default
-to `global`. Adding a client means adding its project path and — only if it ships a non-interactive
+`setup.harnesses` records `name` + `scope` (ADR-029), so `--install-only` re-derives the entry's
+file and preserves the pin read from the entry itself, and a deselect removes at every recorded
+scope; records from before this ADR default to `global`. Adding a client means adding its project path and — only if it ships a non-interactive
 `mcp add` — a `cli_add` in its own plugin module; the wizard has no per-client branches.
 
 **Bad**: A project entry is per-machine by design: it must be gitignored, and a teammate cloning the
@@ -1072,7 +1090,8 @@ answer (measured: `openclaw` 4.2 s, `command-code` 2.1 s).
 
 ## ADR-026 (2026-11-27): The harness menu prefills from the recorded selection, not detection
 
-**Status**: Accepted
+**Status**: Accepted — the preselect rule is superseded by ADR-029 (the record is validated
+against detection first, and only their intersection is preselected)
 
 ### Context
 
@@ -1170,3 +1189,45 @@ the old close-and-join path finishes the job.
 **Mitigations**: Discovery is cleared before the runtime stops,
 `test_daemon_shutdown_is_not_delayed_by_its_own_accept_loop` fails if the join ever stalls again, and
 `test_stop_accepting_is_bounded_when_nobody_accepts` pins the cap.
+
+## ADR-029 (2026-11-28): The install record is `name` + `scope`, validated against detection
+
+**Status**: Accepted (extends ADR-015 to the global config; supersedes ADR-026's preselect rule)
+
+### Context
+
+`setup.harnesses` rows carried `config` paths and `workspace` pins "so cleanup can find the
+entry", and the recorded selection won the menu preselect outright. The paths were exactly the
+local state ADR-015 bans from global files — project state kept re-entering
+`~/.simple-ci/config.yaml` in three separate incidents — and the preselect rule kept offering
+harnesses the user had uninstalled since the last run.
+
+### Decision
+
+A `setup.harnesses` row is `name` + `scope` only, where `scope` is the stored union of installed
+scopes (`"global"`, `"project"`, `"global,project"`). The list has two jobs: save the user's
+selection for setup preselection, and name what uninstall removes. Entry locations are never
+recorded; they are derived from `harnesses/<name>.py` at use time (ADR-015). On every setup run
+the list is **validated against detection**: a recorded harness that no longer probes as
+installed is pruned — its entries are removed first from every derived location still in reach
+(the client CLI's own file included: Cursor's `%APPDATA%/Cursor/User/settings.json` and
+`~/.claude.json` both outlive their detection dirs), because a pruned row can never be cleaned
+again. The menu preselects only what is both recorded **and** detected; a first run preselects
+nothing (the "Select all detected" shortcut row covers it). Re-installing at a different scope
+accumulates: the run writes only its own scope and the row's union grows until a deselect
+removes the entries at every recorded scope. `--install-only` rewrites only files that already
+hold the entry, preserving a project entry's `--workspace` pin read from the entry itself.
+Legacy rows with `config`/`workspace` keys are ignored on load and stripped on the next write.
+
+### Consequences
+
+**Good**: The global config can no longer accumulate workspace state; a stale row cannot
+survive its harness; a scope switch no longer orphans the other scope's entry.
+
+**Bad**: Cleanup is derived, so an entry that outlives every derived location (a hand-moved
+config file) is unreachable, and a project row only reaches the workspace the cleanup command
+runs in — both accepted costs of ADR-015.
+
+**Mitigations**: Pruning removes before it forgets (and the plugin's `remove` now strips both
+root keys, so a CLI-written entry is found too); `test_the_record_carries_no_paths_or_workspace`
+and `test_legacy_record_fields_are_dropped_on_load_and_write` fail if a path ever re-enters a row.

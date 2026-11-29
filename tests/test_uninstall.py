@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from simple_code_indexer.harnesses import Scope
 from simple_code_indexer.setup_wizard import install, uninstall
 from simple_code_indexer.setup_wizard import run as wizard_run
 from simple_code_indexer.setup_wizard.prompts import Prompter
@@ -114,7 +115,7 @@ def _prepare(tmp_path: Path) -> tuple[Path, Path, Path]:
     (global_dir / "models" / "x.gguf").write_bytes(b"gguf")
     _write_config(
         global_dir / "config.yaml",
-        harnesses=[{"name": "cursor", "config": str(target)}],
+        harnesses=[{"name": "cursor", "scope": "global"}],
     )
     return home, target, compose
 
@@ -277,7 +278,7 @@ def test_a_config_that_only_held_the_entry_is_deleted_with_its_directory(
     )
     _write_config(
         home / ".simple-ci" / "config.yaml",
-        harnesses=[{"name": "opencode", "config": str(target)}],
+        harnesses=[{"name": "opencode", "scope": "global"}],
     )
 
     code = _uninstaller(
@@ -306,7 +307,7 @@ def test_codex_marker_block_is_removed_and_the_rest_survives(
     )
     _write_config(
         home / ".simple-ci" / "config.yaml",
-        harnesses=[{"name": "codex", "config": str(target)}],
+        harnesses=[{"name": "codex", "scope": "global"}],
     )
 
     code = _uninstaller(
@@ -324,7 +325,7 @@ def test_a_recorded_config_that_is_gone_is_tolerated(tmp_path: Path) -> None:
     home.mkdir()
     _write_config(
         home / ".simple-ci" / "config.yaml",
-        harnesses=[{"name": "cursor", "config": str(home / ".cursor" / "mcp.json")}],
+        harnesses=[{"name": "cursor", "scope": "global"}],
     )
     prompts = ScriptedPrompter()
 
@@ -337,7 +338,7 @@ def test_a_recorded_config_that_is_gone_is_tolerated(tmp_path: Path) -> None:
     ).run()
 
     assert code == 0
-    assert any("is gone already" in message for message in prompts.messages)
+    assert any("no entry to remove" in message for message in prompts.messages)
 
 
 def test_docker_unavailable_still_deletes_the_docker_assets(tmp_path: Path) -> None:
@@ -364,7 +365,7 @@ def test_a_failed_harness_edit_keeps_the_record_for_a_retry(tmp_path: Path) -> N
     target.parent.mkdir(parents=True)
     target.write_text("{not json", encoding="utf-8")
     config = home / ".simple-ci" / "config.yaml"
-    _write_config(config, harnesses=[{"name": "cursor", "config": str(target)}])
+    _write_config(config, harnesses=[{"name": "cursor", "scope": "global"}])
     prompts = ScriptedPrompter()
 
     code = _uninstaller(
@@ -378,6 +379,73 @@ def test_a_failed_harness_edit_keeps_the_record_for_a_retry(tmp_path: Path) -> N
     assert code == 1
     assert config.is_file()
     assert any("Could not update" in message for message in prompts.messages)
+
+
+def test_a_legacy_record_row_still_removes_the_derived_entry(tmp_path: Path) -> None:
+    """Rows from the `config`/`workspace` era parse as `name` + `scope`, and
+    the entry is found through the plugin instead of a stored path."""
+    home = tmp_path / "home"
+    home.mkdir()
+    target = home / ".cursor" / "mcp.json"
+    target.parent.mkdir(parents=True)
+    target.write_text(
+        json.dumps({"mcpServers": {SERVER: {"command": "old"}}}), encoding="utf-8"
+    )
+    _write_config(
+        home / ".simple-ci" / "config.yaml",
+        harnesses=[
+            {
+                "name": "cursor",
+                "config": str(tmp_path / "elsewhere.json"),
+                "scope": "global",
+                "workspace": str(tmp_path / "project"),
+            }
+        ],
+    )
+
+    code = _uninstaller(
+        home, tmp_path, runner=FakeRunner(docker=False), assume_yes=True
+    ).run()
+
+    assert code == 0
+    assert not target.exists()
+
+
+def test_a_project_scope_record_removes_the_workspace_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    target = project / ".cursor" / "mcp.json"
+    target.parent.mkdir(parents=True)
+    target.write_text(
+        json.dumps({"mcpServers": {SERVER: {"command": "old"}}}), encoding="utf-8"
+    )
+    _write_config(
+        home / ".simple-ci" / "config.yaml",
+        harnesses=[{"name": "cursor", "scope": "global,project"}],
+    )
+
+    code = _uninstaller(
+        home, tmp_path, runner=FakeRunner(docker=False), assume_yes=True
+    ).run()
+
+    assert code == 0
+    assert not target.exists()
+
+
+def test_read_record_parses_the_scope_union(tmp_path: Path) -> None:
+    config = tmp_path / "config.yaml"
+    _write_config(config, harnesses=[{"name": "cursor", "scope": "global,project"}])
+
+    record = uninstall.read_record(config)
+
+    assert record.harnesses == (
+        uninstall.HarnessRecord("cursor", (Scope.GLOBAL, Scope.PROJECT)),
+    )
 
 
 def test_keep_models_requires_uninstall() -> None:

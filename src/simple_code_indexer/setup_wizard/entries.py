@@ -28,6 +28,7 @@ from simple_code_indexer.harnesses import (
     HarnessSpec,
     Scope,
     _json,
+    _toml,
     _yaml,
     entry_argv,
     expand_config_path,
@@ -110,6 +111,30 @@ def cli_target(
     return expand_config_path(pattern, workspace, home)
 
 
+def entry_targets(
+    spec: HarnessSpec, scope: str, workspace: Path, home: Path | None
+) -> list[Path]:
+    """Every file an entry for `spec` at `scope` may live in, CLI target first.
+
+    The install record stores no paths (local state never enters the global
+    config, ADR-015), so cleanup and repin re-derive the targets here: the
+    client CLI's own file (Cursor writes the profile settings file) plus the
+    plugin's config candidates for the scope.
+    """
+    targets: list[Path] = []
+    seen: set[Path] = set()
+    cli = cli_target(spec, scope, workspace, home)
+    candidates = ([cli] if cli is not None else []) + list(
+        spec.candidates(scope, workspace, home)
+    )
+    for path in candidates:
+        resolved = path.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            targets.append(path)
+    return targets
+
+
 def _verify_cli_result(
     spec: HarnessSpec,
     path: Path,
@@ -133,9 +158,9 @@ def _verify_cli_result(
     if stored is None:
         return f"no {server_name!r} entry in {path}"
     if scope == Scope.PROJECT:
-        if _pinned_workspace(entry_argv(stored)) is None:
+        if pinned_workspace(entry_argv(stored)) is None:
             return f"the entry in {path} is not pinned to {workspace}"
-    elif _pinned_workspace(entry_argv(stored)) is not None:
+    elif pinned_workspace(entry_argv(stored)) is not None:
         return f"the global entry in {path} carries a workspace pin"
     return None
 
@@ -302,6 +327,103 @@ def remove_entry(
     )
 
 
+def remove_everywhere(
+    spec: HarnessSpec,
+    *,
+    scope: str,
+    workspace: Path,
+    home: Path | None,
+    server_name: str,
+    runner: Runner,
+    dry_run: bool,
+    say: Callable[[str], None],
+) -> list[EntryOutcome]:
+    """Remove the entry from every file at `scope` that holds it.
+
+    The install record stores no paths (ADR-015), so cleanup re-derives the
+    candidate files from the plugin and strips the entry from each one that has
+    it. The client's remove command runs once first (it knows its own
+    bookkeeping), then every file is merged clean regardless — an entry can
+    live in both the CLI's file and a merged one. Outcomes cover what changed
+    or failed; a file without the entry is skipped silently.
+    """
+    effective = scope_for(spec, scope)
+    outcomes: list[EntryOutcome] = []
+    argv = _remove_argv(spec, effective, workspace, server_name)
+    if argv is not None and runner.which(argv[0]) is not None:
+        if dry_run:
+            outcomes.append(
+                EntryOutcome(VIA_CLI, effective, detail="Would run: " + " ".join(argv))
+            )
+        else:
+            executable = runner.which(argv[0]) or argv[0]
+            result = runner.run(
+                _spawnable([executable, *argv[1:]]),
+                timeout=CLI_TIMEOUT_S,
+                cwd=workspace,
+            )
+            if result.returncode == 0:
+                outcomes.append(
+                    EntryOutcome(VIA_CLI, effective, detail=f"removed with {argv[0]}")
+                )
+    for target in entry_targets(spec, effective, workspace, home):
+        if not target.is_file():
+            continue
+        if dry_run:
+            if holds_entry(spec, target, server_name):
+                outcomes.append(
+                    EntryOutcome(
+                        VIA_CONFIG,
+                        effective,
+                        target,
+                        f"Would remove the entry from {target}",
+                    )
+                )
+            continue
+        try:
+            removed = write.remove(spec, target, server_name)
+        except (TypeError, ValueError, OSError) as exc:
+            say(f"Could not update {target}: {exc}")
+            outcomes.append(EntryOutcome(NOT_WRITTEN, effective, target, str(exc)))
+            continue
+        if not removed:
+            continue
+        write.remove_backups(target)
+        outcomes.append(
+            EntryOutcome(
+                VIA_CONFIG, effective, target, f"removed the entry from {target}"
+            )
+        )
+    return outcomes
+
+
+def holds_entry(spec: HarnessSpec, path: Path, server_name: str) -> bool:
+    """Whether `path` stores this server's entry.
+
+    `spec.remove` is the oracle: it returns None when the entry is not there,
+    and it knows every root the plugin writes under — a CLI-written entry lives
+    under `cli_root_key` (Cursor's settings file uses `mcp.servers`), a merged
+    one under `root_key`, and a TOML plugin owns a marker block.
+    """
+    if not path.is_file():
+        return False
+    try:
+        existing = path.read_text(encoding="utf-8")
+        return spec.remove(existing, name=server_name) is not None
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def entry_pin(spec: HarnessSpec, path: Path, server_name: str) -> str | None:
+    """The `--workspace` pin the entry at `path` carries, or None.
+
+    A repin preserves the pin from the entry itself: the record stores no
+    workspace (ADR-015) and the entry is where the pin belongs (ADR-022).
+    """
+    entry = read_entry(spec, path, server_name)
+    return pinned_workspace(entry_argv(entry)) if entry is not None else None
+
+
 def verify(
     spec: HarnessSpec,
     path: Path,
@@ -323,7 +445,7 @@ def verify(
     argv = entry_argv(entry)
     if not argv:
         return "the entry has no launch command"
-    pinned = _pinned_workspace(argv)
+    pinned = pinned_workspace(argv)
     if scope == Scope.PROJECT and pinned is None:
         return f"the entry is not pinned to {workspace}"
     if scope != Scope.PROJECT and pinned is not None:
@@ -358,13 +480,27 @@ def _entry_env(entry: dict[str, Any]) -> dict[str, Any]:
 def read_entry(
     spec: HarnessSpec, path: Path, server_name: str
 ) -> dict[str, Any] | None:
-    """This server's entry as stored in `path`, or None."""
-    if spec.root_key is None:
+    """This server's entry as stored in `path`, or None.
+
+    A TOML plugin owns a marker block instead of a root-keyed node (Codex), so
+    its entry is read from that block.
+    """
+    if not path.is_file():
         return None
-    return read_entry_at(path, spec.format, spec.root_key, server_name)
+    if spec.format == "toml":
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            return None
+        return _toml.read(text, name=server_name)
+    for key in dict.fromkeys(k for k in (spec.root_key, spec.cli_root_key) if k):
+        entry = read_entry_at(path, spec.format, key, server_name)
+        if entry is not None:
+            return entry
+    return None
 
 
-def _pinned_workspace(argv: list[str]) -> str | None:
+def pinned_workspace(argv: list[str]) -> str | None:
     """The `--workspace` value in `argv`, or None when it carries no pin."""
     for index, item in enumerate(argv):
         if item == "--workspace" and index + 1 < len(argv):

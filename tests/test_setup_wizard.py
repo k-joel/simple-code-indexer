@@ -15,6 +15,7 @@ from simple_code_indexer.harnesses import load_harnesses
 from simple_code_indexer.setup_wizard import (
     SetupAborted,
     Wizard,
+    entries,
     gitignore,
     gpu,
     provision,
@@ -1453,20 +1454,25 @@ def test_install_only_refreshes_the_recorded_entries(
     cursor_config = home / ".cursor" / "mcp.json"
     cursor_config.parent.mkdir(parents=True)
     cursor_config.write_text(
-        '{"mcpServers": {"other": {"command": "x"}}}', encoding="utf-8"
+        '{"mcpServers": {"other": {"command": "x"}, '
+        '"simple-code-indexer": {"command": "stale-python", "args": []}}}',
+        encoding="utf-8",
     )
     config.write_text(
         yaml.safe_dump(
             {
                 "version": 1,
                 "setup": {
-                    "harnesses": [{"name": "cursor", "config": str(cursor_config)}],
+                    "harnesses": [{"name": "cursor", "scope": "global"}],
                 },
             }
         ),
         encoding="utf-8",
     )
     monkeypatch.setenv("SIMPLE_CI_CONFIG", str(config))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     interpreter = install_mod.InstallResult(
         root=tools, platform=sys.platform
     ).interpreter
@@ -1550,11 +1556,67 @@ def test_harness_install_is_recorded_in_the_config(tmp_path: Path) -> None:
 
     assert wizard.run() == 0
 
-    target = home / ".cursor" / "mcp.json"
     setup = _global(home)["setup"]
-    assert setup["harnesses"] == [
-        {"name": "cursor", "config": str(target), "scope": "global"}
+    assert setup["harnesses"] == [{"name": "cursor", "scope": "global"}]
+
+
+def test_the_record_carries_no_paths_or_workspace(tmp_path: Path) -> None:
+    """ADR-015: a `setup.harnesses` row is `name` + `scope`, never a path."""
+    wizard, _project, _home, _repo = _scope_wizard(
+        tmp_path, harnesses="cursor", scope="project"
+    )
+
+    wizard._step_harnesses(
+        install_mod.InstallResult(root=tmp_path / "tool-env", platform="linux")
+    )
+
+    assert wizard._record_harnesses == [{"name": "cursor", "scope": "project"}]
+    for row in wizard._record_harnesses:
+        assert set(row) == {"name", "scope"}
+
+
+def test_legacy_record_fields_are_dropped_on_load_and_write(tmp_path: Path) -> None:
+    """Rows from the `config`/`workspace` era are normalized and never re-saved."""
+    project, home, repo = _workspace(tmp_path)
+    config = home / ".simple-ci" / "config.yaml"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "version": 1,
+                "setup": {
+                    "harnesses": [
+                        {
+                            "name": "cursor",
+                            "config": str(project / ".cursor" / "mcp.json"),
+                            "scope": "project",
+                            "workspace": str(project),
+                        }
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    wizard = Wizard(
+        cwd=project,
+        home=home,
+        repo_root=repo,
+        prompts=ScriptedPrompter(),
+        runner=FakeRunner(),
+    )
+
+    wizard._load_install_record()
+    assert wizard._record_harnesses == [{"name": "cursor", "scope": "project"}]
+
+    paths = wizard._write_global_config(
+        {"base_url": EMBED_URL, "model": "m", "dim": 8}, "faiss", None, 0.0
+    )
+    text = paths[0].read_text(encoding="utf-8")
+    assert _global(home)["setup"]["harnesses"] == [
+        {"name": "cursor", "scope": "project"}
     ]
+    assert str(project) not in text
 
 
 def test_the_tool_environment_is_recorded(tmp_path: Path, real_install) -> None:
@@ -1655,42 +1717,59 @@ def test_deselecting_the_only_harness_removes_the_created_config(
     assert not (home / ".cursor").exists()
 
 
-def test_a_recorded_harness_path_that_moved_is_cleaned_up(
-    tmp_path: Path, monkeypatch
+def test_pruning_an_undetected_harness_reaches_the_entry_outside_its_dir(
+    tmp_path: Path,
 ) -> None:
+    """A pruned row can never be cleaned again, so its entry goes first.
+
+    `~/.claude.json` is a *sibling* of the detection dir `~/.claude`, so the
+    entry can outlive the dir that proves the harness is installed.
+    """
     project, home, repo = _workspace(tmp_path)
-    stale = home / ".old" / "mcp.json"
-    stale.parent.mkdir(parents=True)
-    stale.write_text(
+    entry_file = home / ".claude.json"
+    entry_file.write_text(
         '{"mcpServers": {"simple-code-indexer": {"command": "old"}}}',
         encoding="utf-8",
-    )
-    specs = load_harnesses(user_dirs=[])
-    cursor_index = next(
-        index for index, spec in enumerate(specs) if spec.name == "cursor"
     )
     wizard = Wizard(
         cwd=project,
         home=home,
         repo_root=repo,
-        prompts=ScriptedPrompter(multis=[[cursor_index]]),
+        prompts=ScriptedPrompter(multis=[[]]),
         runner=FakeRunner(),
     )
-    wizard._record_harnesses = [{"name": "cursor", "config": str(stale)}]
-    result = install_mod.InstallResult(root=repo, platform="linux")
+    wizard._record_harnesses = [{"name": "claude_code", "scope": "global"}]
 
-    wizard._step_harnesses(result)
+    wizard._step_harnesses(install_mod.InstallResult(root=repo, platform="linux"))
 
-    target = home / ".cursor" / "mcp.json"
-    assert not stale.exists()
-    assert not stale.parent.exists()
-    document = json.loads(target.read_text(encoding="utf-8"))
-    assert document["mcpServers"]["simple-code-indexer"]["command"] == str(
-        repo / "bin" / "python"
+    assert wizard._record_harnesses == []
+    assert not entry_file.exists()
+
+
+def test_pruning_reaches_the_cli_written_entry(tmp_path: Path) -> None:
+    """Cursor's CLI writes `mcp.servers` into the profile settings file, which
+    no detection dir covers; pruning must still strip the entry there."""
+    project, home, repo = _workspace(tmp_path)
+    settings = home / "AppData" / "Roaming" / "Cursor" / "User" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(
+        '{"mcp": {"servers": {"simple-code-indexer": {"command": "old"}}}, '
+        '"editor.fontSize": 14}',
+        encoding="utf-8",
     )
-    assert wizard._record_harnesses == [
-        {"name": "cursor", "config": str(target), "scope": "global"}
-    ]
+    wizard = Wizard(
+        cwd=project,
+        home=home,
+        repo_root=repo,
+        prompts=ScriptedPrompter(multis=[[]]),
+        runner=FakeRunner(),
+    )
+    wizard._record_harnesses = [{"name": "cursor", "scope": "global"}]
+
+    wizard._step_harnesses(install_mod.InstallResult(root=repo, platform="linux"))
+
+    assert wizard._record_harnesses == []
+    assert json.loads(settings.read_text(encoding="utf-8")) == {"editor.fontSize": 14}
 
 
 def test_harness_selection_parser(tmp_path: Path) -> None:
@@ -1913,8 +1992,9 @@ def _scope_wizard(
     return wizard, project, home, repo
 
 
-def test_a_recorded_selection_is_preselected_over_detection(tmp_path: Path) -> None:
-    """A second run offers what the user chose last time, not what is installed."""
+def test_preselect_is_the_recorded_and_detected_intersection(tmp_path: Path) -> None:
+    """Only a recorded *and* detected harness is preselected; a recorded one
+    that vanished is pruned with its entries instead of offered again."""
     project, home, repo = _workspace(tmp_path)
     (home / ".cursor").mkdir()
     prompts = ScriptedPrompter()
@@ -1927,17 +2007,22 @@ def test_a_recorded_selection_is_preselected_over_detection(tmp_path: Path) -> N
         prompts=prompts,
         runner=FakeRunner(which_map={"cursor": "/bin/cursor"}),
     )
-    wizard._record_harnesses = [{"name": "kilo", "config": str(tmp_path / "k.json")}]
+    wizard._record_harnesses = [
+        {"name": "cursor", "scope": "global"},
+        {"name": "kilo", "scope": "global"},
+    ]
 
     wizard._step_harnesses(
         install_mod.InstallResult(root=tmp_path / "tool-env", platform="linux")
     )
 
-    assert prompts.harness_defaults == [[names.index("kilo")]]
+    assert prompts.harness_defaults == [[names.index("cursor")]]
     assert names.index("cursor") in prompts.harness_detected[0]
+    assert wizard._record_harnesses == [{"name": "cursor", "scope": "global"}]
 
 
-def test_the_first_run_preselects_the_detected_harnesses(tmp_path: Path) -> None:
+def test_a_first_run_preselects_nothing(tmp_path: Path) -> None:
+    """Detection alone never preselects: the saved list drives the default."""
     project, home, repo = _workspace(tmp_path)
     (home / ".cursor").mkdir()
     prompts = ScriptedPrompter(multis=[[]])
@@ -1955,10 +2040,9 @@ def test_the_first_run_preselects_the_detected_harnesses(tmp_path: Path) -> None
         install_mod.InstallResult(root=tmp_path / "tool-env", platform="linux")
     )
 
-    default = prompts.harness_defaults[0]
-    assert names.index("cursor") in default  # config directory
-    assert names.index("codex") in default  # binary that answers
-    assert names.index("zed") not in default
+    assert prompts.harness_defaults == [[]]
+    assert names.index("cursor") in prompts.harness_detected[0]  # config directory
+    assert names.index("codex") in prompts.harness_detected[0]  # binary that answers
 
 
 def test_listing_the_harnesses_writes_nothing(
@@ -2016,14 +2100,7 @@ def test_a_project_entry_pins_the_workspace(tmp_path: Path) -> None:
     ]
     assert "env" not in entry
     assert not (home / ".cursor" / "mcp.json").exists()
-    assert wizard._record_harnesses == [
-        {
-            "name": "cursor",
-            "config": str(target),
-            "scope": "project",
-            "workspace": str(project),
-        }
-    ]
+    assert wizard._record_harnesses == [{"name": "cursor", "scope": "project"}]
 
 
 def test_a_global_entry_is_never_pinned(tmp_path: Path) -> None:
@@ -2042,7 +2119,8 @@ def test_a_global_entry_is_never_pinned(tmp_path: Path) -> None:
     assert "--harness" not in entry["args"]
 
 
-def test_switching_scope_removes_the_old_entry(tmp_path: Path) -> None:
+def test_switching_scope_accumulates_both_entries(tmp_path: Path) -> None:
+    """A run writes only its own scope; the recorded union tracks both."""
     wizard, project, home, repo = _scope_wizard(
         tmp_path, harnesses="cursor", scope="global"
     )
@@ -2063,8 +2141,9 @@ def test_switching_scope_removes_the_old_entry(tmp_path: Path) -> None:
 
     second._step_harnesses(result)
 
-    assert not (home / ".cursor" / "mcp.json").exists()
+    assert (home / ".cursor" / "mcp.json").is_file()
     assert (project / ".cursor" / "mcp.json").is_file()
+    assert second._record_harnesses == [{"name": "cursor", "scope": "global,project"}]
 
 
 def test_running_in_the_home_directory_forces_global(tmp_path: Path) -> None:
@@ -2087,7 +2166,7 @@ def test_running_in_the_home_directory_forces_global(tmp_path: Path) -> None:
 def test_a_client_without_a_project_config_falls_back_to_global(
     tmp_path: Path, capsys
 ) -> None:
-    wizard, project, _home, _repo = _scope_wizard(
+    wizard, project, home, _repo = _scope_wizard(
         tmp_path, harnesses="goose", scope="project"
     )
     result = install_mod.InstallResult(root=tmp_path / "tool-env", platform="linux")
@@ -2095,10 +2174,14 @@ def test_a_client_without_a_project_config_falls_back_to_global(
     wizard._step_harnesses(result)
 
     assert not (project / "goose").exists()
-    recorded = wizard._record_harnesses
-    assert recorded and recorded[0]["scope"] == "global"
-    assert Path(recorded[0]["config"]).is_file()
-    assert "workspace" not in recorded[0]
+    assert wizard._record_harnesses == [{"name": "goose", "scope": "global"}]
+    specs = {spec.name: spec for spec in load_harnesses(user_dirs=[])}
+    targets = [
+        path
+        for path in entries.entry_targets(specs["goose"], "global", project, home)
+        if entries.holds_entry(specs["goose"], path, "simple-code-indexer")
+    ]
+    assert targets
 
 
 def test_the_client_cli_is_preferred_when_it_is_on_path(

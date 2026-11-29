@@ -975,3 +975,18 @@ def test_default_user_dirs_follow_the_workspace(tmp_path: Path, monkeypatch) -> 
     monkeypatch.setenv("SIMPLE_CI_WORKSPACE_ROOT", str(tmp_path))
 
     assert tmp_path.resolve() / "harnesses" in default_user_harness_dirs()
+
+
+def test_scope_parse_accepts_the_stored_union() -> None:
+    assert Scope.parse("global,project") == (Scope.GLOBAL, Scope.PROJECT)
+    assert Scope.parse("project,global") == (Scope.GLOBAL, Scope.PROJECT)
+    assert Scope.parse("project") == (Scope.PROJECT,)
+    assert Scope.parse("") == (Scope.GLOBAL,)
+    assert Scope.parse("bogus") == (Scope.GLOBAL,)
+    assert Scope.parse("project,bogus") == (Scope.PROJECT,)
+
+
+def test_scope_format_writes_the_canonical_union() -> None:
+    assert Scope.format([Scope.PROJECT, Scope.GLOBAL]) == "global,project"
+    assert Scope.format([Scope.GLOBAL]) == "global"
+    assert Scope.format(Scope.parse("global,project")) == "global,project"

@@ -605,7 +605,7 @@ Builds a real wheel from this checkout, installs it into the **same** uv tool en
 - **`--refresh` did not pick up a source-only edit**: uv's build cache is keyed on `pyproject.toml`/`setup.py`/`setup.cfg` and the presence of `src`, not file contents. `ensure_tool` already passes `--refresh`; if it still serves stale code, clear the cache with `uv cache clean`.
 - **Wheel install says `No source checkout found`**: uvx/wheel runs have nothing local to build, so it pins `simple-code-indexer==<version>` from PyPI. Use RUN-010 if you meant to test this tree.
 - **Import still resolves to `<repo>\src\...`**: the reinstall did not flip the flavour. Confirm the command exited 0, then repeat step 2.
-- **A harness entry names a `…\Temp\…` or other nonexistent interpreter**: the server never starts and the client shows only a failed spawn. This is what ISS-023 caused; `--install-only` now refuses that rewrite and leaves the entry alone. Repair both the entry and the record with a real tool environment, then restart the harness:
+- **A harness entry names a `…\Temp\…` or other nonexistent interpreter**: the server never starts and the client shows only a failed spawn. This is what ISS-023 caused; `--install-only` now refuses that rewrite and leaves the entry alone. Repair the entry with a real tool environment (the install record holds no paths, ADR-029, so there is nothing else to fix), then restart the harness:
   ```
   $exe = Join-Path (Join-Path (uv tool dir) 'simple-code-indexer') 'Scripts\pythonw.exe'
   Test-Path $exe            # must be True before repointing
@@ -731,7 +731,7 @@ line; global entries and settings are unaffected.
 **Troubleshooting**
 
 - **`configured entry (global)` when a project entry was expected**: the client's project file is not where the plugin says it is. Check `LOCAL_CONFIGS` in `harnesses/<client>.py` against that client's docs; the file must resolve under the workspace.
-- **`[FAIL] … entry is pinned to this workspace`**: the entry pins a different directory (usually an older checkout). Re-run step 2 from the right folder — `--install-only` also rewrites it, using the recorded `workspace`.
+- **`[FAIL] … entry is pinned to this workspace`**: the entry pins a different directory (usually an older checkout). Re-run step 2 from the right folder — `--install-only` also rewrites it in place, preserving the pin the entry already carries.
 - **The client connects but the index is empty**: the pin worked but the client is refusing project config — Claude Code needs interactive approval for `.mcp.json` servers; Codex and Pi read `.codex/config.toml` / `.pi/mcp.json` only in a trusted project.
 - **`get_status.workspace_source` is `env`**: `WORKSPACE_ROOT` is set and outranks `--workspace`. Unset it before concluding anything about the pin.
 - **The entry must not be committed**: a project entry contains an absolute path. Keep the `.gitignore` entry, or re-run with the file untracked.

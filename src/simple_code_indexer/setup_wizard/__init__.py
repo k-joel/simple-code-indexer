@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -137,14 +138,14 @@ def _detection_table(specs: list[HarnessSpec], home: Path, runner: object) -> li
     return rows
 
 
-def _record(
-    spec: HarnessSpec, target: Path, scope: str, workspace: Path
-) -> dict[str, str]:
-    """One `setup.harnesses` row; `scope`/`workspace` drive later cleanup."""
-    record = {"name": spec.name, "config": str(target), "scope": scope}
-    if scope == Scope.PROJECT:
-        record["workspace"] = str(workspace)
-    return record
+def _record(spec: HarnessSpec, scopes: Iterable[str]) -> dict[str, str]:
+    """One `setup.harnesses` row: name and the union of installed scopes.
+
+    The row never carries a path — entry locations are re-derived from the
+    plugin when needed, because the global config must hold no local state
+    (ADR-015).
+    """
+    return {"name": spec.name, "scope": Scope.format(scopes)}
 
 
 def _entry_message(spec: HarnessSpec, outcome: entries.EntryOutcome) -> str:
@@ -1174,7 +1175,12 @@ class Wizard:
             return value
 
     def _load_install_record(self) -> None:
-        """Remember what an earlier run installed, so a re-run can undo it."""
+        """Remember what an earlier run installed, so a re-run can undo it.
+
+        Rows keep only `name` and `scope`: legacy `config`/`workspace` fields
+        are ignored here and stripped when the config is written, so local
+        state can never round-trip through the global config (ADR-015).
+        """
         path = self.config_path or self._global_config_path()
         if not path.is_file():
             return
@@ -1191,19 +1197,11 @@ class Wizard:
             if not isinstance(item, dict):
                 continue
             name = item.get("name")
-            config = item.get("config")
-            if not (isinstance(name, str) and isinstance(config, str)):
+            if not (isinstance(name, str) and name):
                 continue
-            if not name or not config:
-                continue
-            record = {"name": name, "config": config}
             scope = item.get("scope")
-            if isinstance(scope, str) and scope in {Scope.GLOBAL, Scope.PROJECT}:
-                record["scope"] = scope
-            workspace = item.get("workspace")
-            if isinstance(workspace, str) and workspace:
-                record["workspace"] = workspace
-            records.append(record)
+            parsed = Scope.parse(scope if isinstance(scope, str) else "")
+            records.append({"name": name, "scope": Scope.format(parsed)})
         self._record_harnesses = records
 
     def _write_global_config(
@@ -1242,7 +1240,10 @@ class Wizard:
                 setup["install_kind"] = self._record_install_kind
             setup["tool_env"] = str(self._record_tool_env)
         if self._record_harnesses:
-            setup["harnesses"] = [dict(item) for item in self._record_harnesses]
+            setup["harnesses"] = [
+                {"name": item["name"], "scope": item["scope"]}
+                for item in self._record_harnesses
+            ]
         if setup:
             document["setup"] = setup
         if backend == "qdrant":
@@ -1304,17 +1305,14 @@ class Wizard:
             for index, spec in enumerate(specs)
         }
         detected = [index for index, found in detections.items() if found is not None]
+        self._prune_undetected({specs[index].name for index in detected})
         if self.harnesses is not None:
             selected = self._parse_harness_selection(self.harnesses, specs)
         else:
             recorded = {item["name"] for item in self._record_harnesses}
-            already = [
-                index for index, spec in enumerate(specs) if spec.name in recorded
-            ]
-            # A recorded selection is the user's own answer from a previous run,
-            # so it wins over detection; only a first run (or one that recorded
-            # nothing, e.g. `--harnesses none`) preselects what is installed.
-            default = already if already else detected
+            # Preselect what is both recorded and detected: the list is a saved
+            # selection, and a harness that is gone has been pruned above.
+            default = [index for index in detected if specs[index].name in recorded]
             labels = [
                 f"{spec.label} ({spec.name})" + _detection_suffix(detections[index])
                 for index, spec in enumerate(specs)
@@ -1328,18 +1326,12 @@ class Wizard:
         by_name = {spec.name: spec for spec in specs}
         records = {item["name"]: item for item in self._record_harnesses}
         selected_names = {specs[index].name for index in selected}
-        unresolved: dict[str, dict[str, str]] = {}
         for name, record in records.items():
             if name in selected_names:
                 continue
             spec = by_name.get(name)
-            if spec is None:
-                self.prompts.say(
-                    f"{name}: the harness plugin is gone; leaving {record['config']} alone."
-                )
-                unresolved[name] = record
-                continue
-            self._remove_recorded_entry(spec, record)
+            if spec is not None:
+                self._remove_recorded_entry(spec, record)
 
         scope = self._step_harness_scope([specs[index] for index in selected])
         command = install_result.server_command
@@ -1354,14 +1346,13 @@ class Wizard:
                 continue
             resolved = target.resolve()
             previous = records.get(spec.name)
-            if previous is not None and Path(previous["config"]).resolve() != resolved:
-                self._remove_recorded_entry(spec, previous)
+            prior = Scope.parse(previous.get("scope", "")) if previous is not None else ()
             if resolved in written:
                 self.prompts.say(
                     f"{target} was already updated for {written[resolved].label}; "
                     f"skipping {spec.label}."
                 )
-                kept[spec.name] = _record(spec, target, effective, self.cwd)
+                kept[spec.name] = _record(spec, {*prior, effective})
                 continue
             outcome = entries.install_entry(
                 spec,
@@ -1389,9 +1380,7 @@ class Wizard:
                 )
             written[resolved] = spec
             self._written_harnesses.append((spec, target))
-            recorded_path = outcome.path or target
-            kept[spec.name] = _record(spec, recorded_path, outcome.scope, self.cwd)
-        kept.update(unresolved)
+            kept[spec.name] = _record(spec, {*prior, outcome.scope})
         self._record_harnesses = [kept[name] for name in sorted(kept)]
         self._step_gitignore(scope, specs, selected)
 
@@ -1448,28 +1437,72 @@ class Wizard:
         if added:
             self.prompts.say("Added to .gitignore: " + ", ".join(added))
 
-    def _remove_recorded_entry(self, spec: HarnessSpec, record: dict[str, str]) -> None:
-        """Drop an entry a previous run recorded, at the scope it was written in."""
-        target = Path(record["config"]).expanduser()
-        scope = record.get("scope", Scope.GLOBAL)
-        workspace = Path(record.get("workspace") or self.cwd).expanduser()
-        if not target.is_file():
-            self.prompts.say(f"{spec.label}: no entry to remove at {target}")
+    def _prune_undetected(self, detected_names: set[str]) -> None:
+        """Validate the record against detection and prune what is gone.
+
+        A recorded harness that no longer probes as installed has usually been
+        uninstalled since the last setup. Its entries are removed first wherever
+        they can still be reached — the derived global candidates (the client
+        CLI's own file included) and this workspace's project configs — because
+        a pruned row can never be cleaned again.
+        """
+        if not self._record_harnesses:
             return
-        outcome = entries.remove_entry(
-            spec,
-            scope=scope,
-            workspace=workspace,
-            home=self.home,
-            server_name=SERVER_NAME,
-            runner=self.runner,
-            dry_run=self.dry_run,
-            say=self.prompts.say,
-            target=target,
-        )
-        if not self.dry_run and outcome.wrote:
-            install.prune_empty_dirs(target.parent, stop=self.home)
-        self.prompts.say(f"{spec.label}: {outcome.detail}")
+        specs = {spec.name: spec for spec in load_harnesses()}
+        kept: list[dict[str, str]] = []
+        for record in self._record_harnesses:
+            name = record["name"]
+            if name in detected_names:
+                kept.append(record)
+                continue
+            spec = specs.get(name)
+            if spec is None:
+                self.prompts.say(
+                    f"{name}: the harness plugin is gone; dropping the record."
+                )
+                continue
+            self.prompts.say(
+                f"{name}: not detected any more; removing its entries "
+                "and dropping the record."
+            )
+            for scope in Scope.parse(record.get("scope", "")):
+                outcomes = entries.remove_everywhere(
+                    spec,
+                    scope=scope,
+                    workspace=self.cwd,
+                    home=self.home,
+                    server_name=SERVER_NAME,
+                    runner=self.runner,
+                    dry_run=self.dry_run,
+                    say=self.prompts.say,
+                )
+                for outcome in outcomes:
+                    self.prompts.say(f"{spec.label}: {outcome.detail}")
+        self._record_harnesses = kept
+
+    def _remove_recorded_entry(self, spec: HarnessSpec, record: dict[str, str]) -> None:
+        """Drop the entries a previous run recorded, at every recorded scope.
+
+        The record stores no paths (ADR-015), so the targets are re-derived
+        from the plugin: its config candidates plus the client CLI's own file.
+        """
+        for scope in Scope.parse(record.get("scope", "")):
+            outcomes = entries.remove_everywhere(
+                spec,
+                scope=scope,
+                workspace=self.cwd,
+                home=self.home,
+                server_name=SERVER_NAME,
+                runner=self.runner,
+                dry_run=self.dry_run,
+                say=self.prompts.say,
+            )
+            if not outcomes:
+                self.prompts.say(f"{spec.label}: no entry to remove ({scope}).")
+            for outcome in outcomes:
+                if not self.dry_run and outcome.wrote and outcome.path is not None:
+                    install.prune_empty_dirs(outcome.path.parent, stop=self.home)
+                self.prompts.say(f"{spec.label}: {outcome.detail}")
 
     def _parse_harness_selection(
         self, value: str, specs: list[HarnessSpec]
@@ -1614,29 +1647,44 @@ def _repin_recorded_harnesses(prompts: Prompter, *, dry_run: bool) -> int:
         spec = specs.get(item.name)
         if spec is None:
             prompts.say(
-                f"{item.name}: the harness plugin is gone; leaving {item.config} alone."
+                f"{item.name}: the harness plugin is gone; "
+                "its entries cannot be located."
             )
             failures += 1
             continue
-        workspace = item.workspace or Path.cwd()
-        # `home` must come from the real profile: a recorded global entry points
-        # at a real config path, and a repin has to reach the same file.
-        outcome = entries.install_entry(
-            spec,
-            scope=item.scope,
-            workspace=workspace,
-            home=Path.home(),
-            server_name=SERVER_NAME,
-            command=result.server_command,
-            env={},
-            runner=runner,
-            dry_run=dry_run,
-            say=prompts.say,
-            target=item.config,
-        )
-        prompts.say(f"{spec.label} ({item.scope}): {outcome.detail}")
-        if not outcome.wrote:
-            failures += 1
+        for scope in item.scopes:
+            for target in entries.entry_targets(spec, scope, Path.cwd(), Path.home()):
+                if not entries.holds_entry(spec, target, SERVER_NAME):
+                    continue
+                workspace = Path.cwd()
+                if scope == Scope.PROJECT:
+                    pin = entries.entry_pin(spec, target, SERVER_NAME)
+                    if pin is not None:
+                        workspace = Path(pin)
+                    else:
+                        prompts.say(
+                            f"{spec.label}: the entry in {target} carries no "
+                            "--workspace pin; pointing it at the current directory."
+                        )
+                # `home` must come from the real profile: a derived global entry
+                # points at a real config path, and a repin has to reach the
+                # same file.
+                outcome = entries.install_entry(
+                    spec,
+                    scope=scope,
+                    workspace=workspace,
+                    home=Path.home(),
+                    server_name=SERVER_NAME,
+                    command=result.server_command,
+                    env={},
+                    runner=runner,
+                    dry_run=dry_run,
+                    say=prompts.say,
+                    target=target,
+                )
+                prompts.say(f"{spec.label} ({scope}): {outcome.detail}")
+                if not outcome.wrote:
+                    failures += 1
     return 1 if failures else 0
 
 
