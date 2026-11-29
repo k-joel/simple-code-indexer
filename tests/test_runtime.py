@@ -152,17 +152,38 @@ def test_stop_joins_the_service_probe(
     assert order == ["probe", "stop-returned"]
 
 
-def test_writer_heartbeat_lives_and_then_clears(tmp_path: Path) -> None:
+def test_writer_state_is_written_once_and_then_clears(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     writer = _start(settings)
     with db.connect(settings.index_db_path) as conn:
         assert db.get_meta(conn, db.WRITER_PID_KEY) == str(os.getpid())
-        assert db.get_meta(conn, db.WRITER_HEARTBEAT_KEY)
+        assert db.get_meta(conn, db.WRITER_STARTED_AT_KEY)
+
+    state = runtime.writer_state(settings)
+    assert state["writer_pid"] == os.getpid()
+    assert state["writer_ok"] is True
+    assert state["writer_age_s"] is not None and state["writer_age_s"] >= 0.0
 
     writer.stop()
     with db.connect(settings.index_db_path) as conn:
         assert db.get_meta(conn, db.WRITER_PID_KEY) == ""
 
-    state = runtime.writer_state(settings, stale_after_s=15.0)
+    state = runtime.writer_state(settings)
     assert state["writer_pid"] is None
     assert state["writer_ok"] is False
+
+
+def test_writer_state_reports_a_dead_pid_as_not_ok(tmp_path: Path) -> None:
+    """The pid row outliving the process must not read as a live writer."""
+    settings = _settings(tmp_path)
+    with db.connect(settings.index_db_path) as conn:
+        db.ensure_schema(conn)
+        with conn:
+            db.set_meta(conn, db.WRITER_PID_KEY, "999999999")
+            db.set_meta(conn, db.WRITER_STARTED_AT_KEY, "2026-01-01T00:00:00+00:00")
+
+    state = runtime.writer_state(settings)
+
+    assert state["writer_pid"] == 999999999
+    assert state["writer_ok"] is False
+    assert state["writer_age_s"] is not None and state["writer_age_s"] > 0.0

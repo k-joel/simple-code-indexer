@@ -83,3 +83,5 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
 ---
 
 ## Open
+
+_(No open issues.)_

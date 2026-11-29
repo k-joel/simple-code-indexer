@@ -318,7 +318,6 @@ sidecar daemon — writer role (one per workspace, detached)
        ├─ watcher             one recursive Observer thread
        ├─ writer thread       queue consumer; sole SQLite/vector writer
        ├─ sweep timer         optional reconciliation; off by default
-       ├─ heartbeat thread    publishes meta.writer_pid / writer_heartbeat
        └─ managed services    optional Docker containers, started fail-soft
 ```
 
@@ -361,12 +360,11 @@ than silently reverting to a competing embedded writer.
 | Process / thread | Role | Owns |
 |---|---|---|
 | MCP server (one per harness session) | reader | stdio JSON-RPC, read-only queries, session registration, harness watchdog |
-| Sidecar daemon (one per workspace) | writer | writer lease, watcher, writer queue/thread, sweep timer, heartbeat, vector stores, managed services |
+| Sidecar daemon (one per workspace) | writer | writer lease, watcher, writer queue/thread, sweep timer, vector stores, managed services |
 | Embedded server (one per workspace) | writer + reader | the same writer components plus the stdio server |
 | `watcher` thread | writer | one recursive filesystem watch |
 | `index-writer` thread | writer | queue consumption, SQLite transactions, embeddings, vector upserts |
 | `sweep-timer` thread | writer | periodic or dormant reconciliation requests |
-| `writer-heartbeat` thread | writer | `meta` liveness rows for readers |
 | `grammar-prefetch` thread | either | best-effort tree-sitter grammar loading |
 | `service-probe` thread | writer | vector-store / embedding readiness probe |
 
@@ -599,7 +597,7 @@ old vector left by a crash to a new chunk. sqlite-vec uses the same label as its
 | `faiss_path`, `faiss_dim` | FAISS binding; `faiss_dim` is `<dim>:<fingerprint>` when a fingerprint exists |
 | `sqlite_vec_store`, `sqlite_vec_dim` | sqlite-vec binding; `sqlite_vec_store` is the constant `sqlite-vec`, the dim slot carries `<dim>:<fingerprint>` |
 | `vector_label_seq` | highest label ever allocated |
-| `writer_pid`, `writer_heartbeat`, `writer_started_at` | writer liveness for readers without a daemon RPC |
+| `writer_pid`, `writer_started_at` | writer identity for readers without a daemon RPC; liveness comes from probing the pid |
 
 `ensure_schema` also migrates the legacy `embedding_state.qdrant_point_id` column
 to `vector_id` with a guarded `ALTER TABLE ... RENAME COLUMN`.
@@ -801,9 +799,9 @@ Package: `src/simple_code_indexer/` (import `simple_code_indexer`).
 | `ignore.py` | layered workspace `.gitignore` resolution |
 | `indexer.py` | `index_one_file`, queue consumer, re-embed pass, reconciliation sweep |
 | `watcher.py` | one recursive observer, per-path debounce, event filtering |
-| `runtime.py` | `WriterRuntime`: lease, writer thread, watcher, sweeps, heartbeat, services |
-| `workspace_lock.py` | cross-platform advisory file lease |
-| `parent_watch.py` | harness process discovery (launch chain, raw ancestor walk, ancestor install dirs) and liveness watchdog |
+| `runtime.py` | `WriterRuntime`: lease, writer thread, watcher, sweeps, services |
+| `workspace_lock.py` | writer-lease wrapper over `filelock` (`preserve_lock_file`) |
+| `parent_watch.py` | harness process discovery (launch chain, raw ancestor walk, ancestor install dirs) and liveness watchdog, on `psutil` |
 | `mcp_roots.py` | bounded `roots/list` probe used as the second workspace source |
 | `services.py` | managed Docker container startup and readiness probes |
 | `cli.py` | console entry point: `setup` / `serve` / `uninstall` / `status` / `version` subcommands |
@@ -1115,8 +1113,8 @@ applied first and remains the fixed fallback.
    event).
 7. Start `index-writer`, enqueue the startup `SWEEP_REQUEST`, start the watcher,
    start `sweep-timer`.
-8. Publish `meta.writer_pid` / `writer_heartbeat` / `writer_started_at` and start
-   the heartbeat thread.
+8. Publish `meta.writer_pid` / `writer_started_at` once (no periodic refresh —
+   readers probe the pid instead).
 
 `stop()` is idempotent and order-sensitive: stop the watcher, signal the shared
 stop event (which also ends the probe's retry loop), join the
@@ -1129,9 +1127,11 @@ publish files the old one then deletes. `clear_vector_dirty` is unscoped;
 releasing the lease first would let the old process clear the next writer's
 dirty flags.
 
-`workspace_lock.FileLock` uses `msvcrt.locking` on Windows and `fcntl.flock` on
-POSIX. The open handle is the lease: the OS releases it when the process exits,
-so a killed writer never leaves a stale lock (only the file).
+`workspace_lock.FileLock` wraps `filelock.FileLock` with
+`is_singleton=False` (two instances for one path must contend, not share one
+object) and `preserve_lock_file=True` (the lease file is never unlinked, so two
+writers cannot lock different inodes of the same path). The OS lock lives on the
+open handle, so a killed writer never leaves a stale lock — only the file.
 
 ### 7.10 `sidecar/`
 
@@ -1177,8 +1177,9 @@ so a killed writer never leaves a stale lock (only the file).
 - `_call_tool` dispatches to `_search_code`, `_symbol_lookup`, or
   `_status_payload`; readers pass `readonly=True` to semantic search.
 - `_status_payload` is role-aware: a reader merges the daemon's status when
-  reachable and otherwise falls back to `meta.writer_pid` /
-  `meta.writer_heartbeat` with a staleness threshold of `3 * heartbeat_s`.
+  reachable and otherwise reports `meta.writer_pid` with `writer_ok` from a
+  `parent_watch.watch_process` probe and `writer_age_s` from
+  `meta.writer_started_at`.
 - Startup is non-blocking for queries: readers can serve `ready: false` before
   the database exists; the writer performs schema/identity work before serving.
 
@@ -1194,10 +1195,14 @@ spawns stdio children with `shell: true` (`harness -> cmd.exe -> uv/python ->
 server`); a shell reached above the harness still ends the walk, so a
 terminal-launched server has no harness. `parent_watch.ancestor_chain()` exposes
 the raw, boundary-free ancestor walk that harness workspace discovery uses.
-Nothing above the harness is watched. Liveness is a process handle on Windows,
-and on Linux the `/proc/<pid>/stat` start time plus state (a zombie counts as
-dead, because `kill(pid, 0)` still succeeds for one); other POSIX hosts fall
-back to `kill(pid, 0)`. When the harness disappears, `server._serve` runs role
+Nothing above the harness is watched. Process inspection is `psutil` on every
+platform: the process table comes from `process_iter`, liveness from
+`Process.is_running()` (`(pid, create_time)` identity, so a recycled pid reads as
+dead) plus an explicit zombie check, and executable images from `Process.exe()` —
+which is also how the venv trampoline is recognized, so the check works on macOS
+where `/proc` does not exist. A process the reader cannot query (e.g.
+`AccessDenied` across an elevation boundary) counts as gone. When the harness
+disappears, `server._serve` runs role
 cleanup and exits with `os._exit(0)`:
 `stdio_server`'s stdin reader blocks in a non-cancellable worker thread, so
 returning from the serve loop could hang on the open pipe. The daemon
@@ -1447,7 +1452,7 @@ message.
   "index_ready": true,
   "writer_pid": 1234,
   "writer_ok": true,
-  "writer_heartbeat_age_s": 1.2,
+  "writer_age_s": 1.2,
   "writer_log_file": "d:/projects/my-app/.simple-ci/log/writer.log",
   "daemon_endpoint": "\\\\.\\pipe\\simple-code-indexer-…",
   "sessions": 2,
@@ -1535,12 +1540,14 @@ won (`env`, `roots`, `harness:<name>`, or `cwd`).
 ### 9.5 Platform behavior
 
 - **Windows:** single `ReadDirectoryChangesW` subtree watch; named-pipe sidecar
-  endpoint; `msvcrt` file lease; case-insensitive `.gitignore` matching; loopback
+  endpoint; case-insensitive `.gitignore` matching; loopback
   URLs rewritten to `127.0.0.1`; `CREATE_NO_WINDOW` for daemon and subprocess
   children so GUI harnesses do not get stray consoles.
 - **POSIX:** one recursive inotify watch; AF_UNIX socket in an `XDG_RUNTIME_DIR`
-  or `/tmp` per-user directory; `fcntl` lease; `start_new_session=True` daemon
+  or `/tmp` per-user directory; `start_new_session=True` daemon
   spawn.
+- **Both:** the writer lease is `filelock.FileLock` (`preserve_lock_file=True`)
+  and process inspection is `psutil`, so neither has a per-platform code path.
 - The workspace is the process cwd on every platform; `WORKSPACE_ROOT` is the
   escape hatch when a harness spawns servers elsewhere.
 

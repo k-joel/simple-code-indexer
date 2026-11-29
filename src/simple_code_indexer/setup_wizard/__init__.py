@@ -1346,7 +1346,9 @@ class Wizard:
                 continue
             resolved = target.resolve()
             previous = records.get(spec.name)
-            prior = Scope.parse(previous.get("scope", "")) if previous is not None else ()
+            prior = (
+                Scope.parse(previous.get("scope", "")) if previous is not None else ()
+            )
             if resolved in written:
                 self.prompts.say(
                     f"{target} was already updated for {written[resolved].label}; "

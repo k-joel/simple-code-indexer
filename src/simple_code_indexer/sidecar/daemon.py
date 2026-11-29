@@ -103,10 +103,10 @@ class SidecarDaemon:
             except OSError:
                 pass
         authkey = token.encode("ascii")
-        if sys.platform == "win32":
-            self._listener = Listener(self.endpoint, authkey=authkey)
-        else:
-            self._listener = Listener(self.endpoint, family="AF_UNIX", authkey=authkey)
+        # Listener infers the transport from the address (a \\-prefixed string
+        # is a named pipe, anything else an AF_UNIX path).
+        self._listener = Listener(self.endpoint, authkey=authkey)
+        if sys.platform != "win32":
             try:
                 os.chmod(self.endpoint, 0o600)
             except OSError:
@@ -320,7 +320,7 @@ class SidecarDaemon:
             "uptime_s": time.monotonic() - self._started_at,
             "writer_pid": writer["writer_pid"],
             "writer_ok": writer["writer_ok"],
-            "writer_heartbeat_age_s": writer["writer_heartbeat_age_s"],
+            "writer_age_s": writer["writer_age_s"],
         }
 
     def _timeout(self) -> float:

@@ -2,8 +2,12 @@
 
 Used by the embedded MCP server (``mode: embedded``) and by the sidecar daemon.
 The runtime owns the workspace lease, the writer thread, the watcher, the sweep
-timer, the service probe, and the writer heartbeat. Shutdown always finalizes
-(persists vectors and clears dirty flags) *before* releasing the lease.
+timer, and the service probe. Shutdown always finalizes (persists vectors and
+clears dirty flags) *before* releasing the lease.
+
+Writer liveness is published once, as ``meta.writer_pid`` +
+``meta.writer_started_at``; readers probe the pid rather than reading a
+periodically refreshed row, so nothing here opens the index on a timer.
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ from watchdog.observers.api import BaseObserver
 from simple_code_indexer import (
     db,
     indexer,
+    parent_watch,
     services,
     vector_store,
     watcher,
@@ -57,7 +62,6 @@ class WriterRuntime:
         self._work_queue: indexer.WorkQueue | None = None
         self._writer_thread: threading.Thread | None = None
         self._sweep_thread: threading.Thread | None = None
-        self._heartbeat_thread: threading.Thread | None = None
         self._probe_thread: threading.Thread | None = None
         self._observer: BaseObserver | None = None
 
@@ -167,28 +171,10 @@ class WriterRuntime:
             settings,
             **{
                 db.WRITER_PID_KEY: str(os.getpid()),
-                db.WRITER_HEARTBEAT_KEY: f"{time.time():.3f}",
                 db.WRITER_STARTED_AT_KEY: self._started_at_iso,
             },
         )
-        self._heartbeat_thread = threading.Thread(
-            target=self._heartbeat_loop,
-            name="writer-heartbeat",
-            daemon=True,
-        )
-        self._heartbeat_thread.start()
         logger.info("writer runtime ready (pid=%d)", os.getpid())
-
-    def _heartbeat_loop(self) -> None:
-        interval = max(0.5, self.settings.heartbeat_s)
-        while not self._stop.wait(interval):
-            _set_writer_meta(
-                self.settings,
-                **{
-                    db.WRITER_PID_KEY: str(os.getpid()),
-                    db.WRITER_HEARTBEAT_KEY: f"{time.time():.3f}",
-                },
-            )
 
     def stop(self) -> None:
         """Stop writers, flush while the lease is held, then release the lease."""
@@ -203,14 +189,10 @@ class WriterRuntime:
         self._stop.set()
         self._join(self._probe_thread, PROBE_JOIN_TIMEOUT_S)
         self._join(self._sweep_thread, 2.0)
-        self._join(self._heartbeat_thread, 2.0)
         self._join(self._writer_thread, DRAIN_TIMEOUT_S)
         _set_writer_meta(
             self.settings,
-            **{
-                db.WRITER_PID_KEY: "",
-                db.WRITER_HEARTBEAT_KEY: f"{time.time():.3f}",
-            },
+            **{db.WRITER_PID_KEY: ""},
         )
         try:
             vector_store.flush(self.settings)
@@ -234,7 +216,7 @@ class WriterRuntime:
             "role": "writer",
             "writer_pid": os.getpid() if alive else None,
             "writer_ok": alive,
-            "writer_heartbeat_age_s": 0.0 if alive else None,
+            "writer_age_s": 0.0 if alive else None,
             "watcher_alive": watcher.is_alive(),
             "last_sweep": indexer.LAST_SWEEP,
             "ignored_dirs": stats.ignored_dirs if stats else 0,
@@ -255,20 +237,25 @@ class WriterRuntime:
 
 
 def _set_writer_meta(settings: Settings, **values: str) -> None:
-    """Best-effort writer liveness row; a failure must never stop indexing."""
+    """Best-effort writer state row; a failure must never stop indexing."""
     try:
         with db.connect(settings.index_db_path) as conn, conn:
             for key, value in values.items():
                 db.set_meta(conn, key, value)
     except sqlite3.Error:
-        logger.debug("cannot update the writer heartbeat", exc_info=True)
+        logger.debug("cannot update the writer state", exc_info=True)
 
 
-def writer_state(settings: Settings, *, stale_after_s: float) -> dict[str, Any]:
-    """Writer liveness from `meta` (readers use this when no daemon is reachable)."""
+def writer_state(settings: Settings) -> dict[str, Any]:
+    """Writer liveness from `meta` (readers use this when no daemon is reachable).
+
+    The rows are written once at startup, so liveness comes from probing the
+    recorded pid instead of from a periodically refreshed heartbeat. A pid that
+    no longer exists -- or was reused by another process -- reads as not alive.
+    """
     result: dict[str, Any] = {
         "writer_pid": None,
-        "writer_heartbeat_age_s": None,
+        "writer_age_s": None,
         "writer_ok": False,
     }
     try:
@@ -276,26 +263,34 @@ def writer_state(settings: Settings, *, stale_after_s: float) -> dict[str, Any]:
             if conn is None:
                 return result
             pid = db.get_meta(conn, db.WRITER_PID_KEY)
-            beat = db.get_meta(conn, db.WRITER_HEARTBEAT_KEY)
+            started_at = db.get_meta(conn, db.WRITER_STARTED_AT_KEY)
     except sqlite3.Error:
-        logger.debug("cannot read the writer heartbeat", exc_info=True)
+        logger.debug("cannot read the writer state", exc_info=True)
         return result
     if pid:
         try:
             result["writer_pid"] = int(pid)
         except ValueError:
             result["writer_pid"] = None
-    age: float | None = None
-    if beat:
+    if started_at:
         try:
-            age = max(0.0, time.time() - float(beat))
+            started = datetime.fromisoformat(started_at)
+            result["writer_age_s"] = max(0.0, time.time() - started.timestamp())
         except ValueError:
-            age = None
-    result["writer_heartbeat_age_s"] = age
-    result["writer_ok"] = (
-        result["writer_pid"] is not None and age is not None and age <= stale_after_s
-    )
+            result["writer_age_s"] = None
+    result["writer_ok"] = _pid_alive(result["writer_pid"])
     return result
+
+
+def _pid_alive(pid: int | None) -> bool:
+    """True when `pid` names a live process; PID-reuse safe where psutil can tell."""
+    if pid is None:
+        return False
+    process = parent_watch.watch_process(pid)
+    if process is None:
+        return False
+    process.close()
+    return True
 
 
 def vector_index_age(settings: Settings) -> float | None:

@@ -213,7 +213,7 @@ def test_status_payload_merges_the_daemon_status_in_reader_mode(
         "type": "status",
         "writer_pid": 999,
         "writer_ok": True,
-        "writer_heartbeat_age_s": 0.5,
+        "writer_age_s": 0.5,
         "writer_log_file": "writer.log",
         "endpoint": "pipe",
         "sessions": 2,
@@ -234,7 +234,7 @@ def test_status_payload_merges_the_daemon_status_in_reader_mode(
     assert payload["index_ready"] is True
     assert payload["writer_pid"] == 999
     assert payload["writer_ok"] is True
-    assert payload["writer_heartbeat_age_s"] == 0.5
+    assert payload["writer_age_s"] == 0.5
     assert payload["writer_log_file"] == "writer.log"
     assert payload["daemon_endpoint"] == "pipe"
     assert payload["sessions"] == 2

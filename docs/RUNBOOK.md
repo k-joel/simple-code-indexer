@@ -318,7 +318,7 @@ Stops one workspace's sidecar writer and removes stale discovery files after a f
 
 - **`Access is denied`**: use an account that can stop the process.
 - **The daemon respawns immediately**: a reader is still attached. Close the harness or stop the reader process first; `get_status.sessions` and `writer.log` identify live sessions.
-- **`daemon.json` is missing but a writer is running**: find the pid with `get_status.writer_pid` or the heartbeat rows in `index.db`. Do not kill processes by image name because other workspaces have their own daemons.
+- **`daemon.json` is missing but a writer is running**: find the pid with `get_status.writer_pid` or the `writer_pid`/`writer_started_at` rows in `index.db`. Do not kill processes by image name because other workspaces have their own daemons.
 - **The delete in RUN-004 still fails**: reread `daemon.json`, confirm the writer pid, and repeat the stop.
 
 ## RUN-006 (2026-11-15) (SAFE): Read the sidecar session timeline
@@ -348,7 +348,7 @@ Reads `writer.log` to identify attached harnesses, live session counts, and shut
 - **`writer.log` is missing**: the workspace has not run a sidecar writer. Check `get_status.role`; readers write `reader.log`, and embedded mode writes `embed.log`.
 - **No `session registered` line appears but the tools work**: use the `writer_log_file` path from `get_status` to avoid reading another workspace's log.
 - **Repeated `workspace lock acquired` lines appear within seconds**: more than one daemon started. Stop the extras with RUN-005 and check for a slow daemon spawn.
-- **The tail contains mostly `db open ... (rw)` heartbeat lines**: use the filter in step 3 or increase the tail count.
+- **The tail contains mostly `db open ... (rw)` lines**: use the filter in step 3 or increase the tail count. These come from `index-writer` (one per embedding state write) and `sidecar-client`; the 5 s heartbeat that used to dominate them is gone (ADR-032).
 
 ## RUN-007 (2026-11-18) (SAFE): Regenerate the language catalog
 

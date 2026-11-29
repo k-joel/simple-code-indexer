@@ -191,7 +191,6 @@ def _listener_for(settings: Settings, token: str) -> Listener:
             Path(endpoint).unlink()
         except OSError:
             pass
-        return Listener(endpoint, family="AF_UNIX", authkey=token.encode("ascii"))
     return Listener(endpoint, authkey=token.encode("ascii"))
 
 

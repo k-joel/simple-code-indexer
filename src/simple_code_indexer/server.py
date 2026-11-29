@@ -164,7 +164,7 @@ def _status_payload(
         "index_ready": index_ready,
         "writer_pid": os.getpid() if role == "writer" else None,
         "writer_ok": role == "writer",
-        "writer_heartbeat_age_s": 0.0 if role == "writer" else None,
+        "writer_age_s": 0.0 if role == "writer" else None,
         "writer_log_file": str(log_file) if log_file else None,
         "daemon_endpoint": None,
         "sessions": 1 if role == "writer" else 0,
@@ -180,7 +180,7 @@ def _status_payload(
             {
                 "writer_pid": status.get("writer_pid"),
                 "writer_ok": bool(status.get("writer_ok")),
-                "writer_heartbeat_age_s": status.get("writer_heartbeat_age_s"),
+                "writer_age_s": status.get("writer_age_s"),
                 "writer_log_file": status.get("writer_log_file"),
                 "daemon_endpoint": status.get("endpoint"),
                 "sessions": int(status.get("sessions") or 0),
@@ -196,12 +196,12 @@ def _status_payload(
         )
         return payload
 
-    state = runtime.writer_state(settings, stale_after_s=3.0 * settings.heartbeat_s)
+    state = runtime.writer_state(settings)
     payload.update(
         {
             "writer_pid": state["writer_pid"],
             "writer_ok": state["writer_ok"],
-            "writer_heartbeat_age_s": state["writer_heartbeat_age_s"],
+            "writer_age_s": state["writer_age_s"],
             "writer_log_file": str(
                 logging_setup.log_path(settings, logging_setup.WRITER_LOG_FILENAME)
             ),

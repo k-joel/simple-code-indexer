@@ -1231,3 +1231,119 @@ runs in — both accepted costs of ADR-015.
 **Mitigations**: Pruning removes before it forgets (and the plugin's `remove` now strips both
 root keys, so a CLI-written entry is found too); `test_the_record_carries_no_paths_or_workspace`
 and `test_legacy_record_fields_are_dropped_on_load_and_write` fail if a path ever re-enters a row.
+
+## ADR-030 (2026-11-29): `psutil` replaces the two hand-written process-inspection backends
+
+**Status**: Accepted (supersedes the Win32 Toolhelp / `ps` + `/proc` pair in `parent_watch.py`)
+
+### Context
+
+`parent_watch.py` carried two complete backends — `CreateToolhelp32Snapshot` +
+`OpenProcess`/`WaitForSingleObject`/`QueryFullProcessImageNameW` via `ctypes` on Windows, and
+`ps -A` + `/proc/<pid>/stat` + `os.kill` on POSIX — for a 545-line module. Two defects came
+with the duplication: Windows had **no PID-reuse guard** (`_start_marker` returned `None`), and
+`_executable_path` was dead on **macOS**, which has no `/proc`, so `ancestor_install_dirs` and
+`_is_trampoline` silently did nothing there (ISS-032). Measured on the dev host, the psutil
+table is ~3.2× the Toolhelp cost (16.8 ms vs 5.3 ms per call, ~320 processes).
+
+### Decision
+
+Process inspection is `psutil` on every platform: `process_iter(["ppid","name"])` for the
+table, `Process.is_running()` plus an explicit `STATUS_ZOMBIE` check for liveness, and
+`Process.exe()` for the image path. `psutil` is used **only** here. It is deliberately not used
+for `provision.port_*` (Docker's published-port mapping is the source of truth, and psutil
+reports host sockets), Docker Desktop detection, or GPU detection — psutil exposes none of
+those. The public API (`watch_process`, `ancestor_chain`, `ancestor_install_dirs`,
+`harness_process`, `ParentWatchdog`) and the injectable `table=` parameters are unchanged, so
+the tests keep their injection points.
+
+### Consequences
+
+**Good**: one backend instead of two; ~150 lines gone; PID reuse is now detected everywhere
+(`is_running()` compares `(pid, create_time)`); the macOS gap closes — `Process.exe()` works
+there, so `ancestor_install_dirs` and `_is_trampoline` stop being no-ops (ISS-032). No process
+handle is held between calls, which also removes the old handle leak on `watch_process`'s
+`None` return path.
+
+**Bad**: one new compiled runtime dependency; the table build is ~3.2× slower. Nothing caches
+the table: the three startup callers (`server.py`, `config.py`, `harnesses/commandcode.py`)
+are independent call chains, so a cache would need a TTL and hidden global state to save
+~50 ms once per process start. A process the reader cannot open (`AccessDenied`) counts as
+gone — the same verdict the old Windows handle path reached — which keeps `_pid_alive` and the
+daemon reaper unchanged.
+
+**Rejected alternatives**: report §3.2 (`sysconfig.get_path` for `Scripts`/`bin`) — it reads the
+*running* interpreter's scheme, so `InstallResult(root=…, platform="win32")` would return
+`bin` on a Linux host and break the test that exercises the Windows layout from any host; the
+directory name is a venv-layout constant. Report §3.4 (`os.path.normcase` for case folding) —
+`ntpath.normcase` rewrites `/` to `\` and lowercases, which corrupts the `.gitignore` glob
+patterns in `ignore.py`/`setup_wizard/gitignore.py` (`[A-Z]` would widen to `[a-z]`).
+
+## ADR-031 (2026-11-29): `filelock` backs the writer lease, with `preserve_lock_file`
+
+**Status**: Accepted (replaces the `msvcrt.locking` / `fcntl.flock` branch; retires the
+`docs/NOTES.md` objection that filelock deletes the lock file)
+
+### Context
+
+`workspace_lock.FileLock` branched on `sys.platform` to hold one byte with `msvcrt.locking`
+(Windows) or `fcntl.flock` (POSIX). Both spellings carry the property that matters: the OS
+releases the lease when the holder dies, so a killed writer never leaves a stale lock. A survey
+of `filelock` found it *deleted* the lock file on release, which opens a split-brain race —
+two writers can each lock a different inode of the same pathname — so it was recorded as
+unsuitable. That changed: `filelock` ≥ 3.30 has `preserve_lock_file=True`, documented as
+"keep the lock pathname on release" (`WindowsFileLock` skips its post-release unlink).
+
+### Decision
+
+`workspace_lock.FileLock` wraps `filelock.FileLock(path, is_singleton=False,
+preserve_lock_file=True)`, pinned `>=3.30`, keeping the existing API (`acquire() -> bool`,
+`release()`, idempotent per instance, never raises on contention — the `Timeout` becomes
+`False`). `is_singleton=False` is explicit because the process-global singleton would hand a
+second caller the first caller's lock instead of making it contend. A genuine `OSError` still
+propagates. `portalocker` 4.4.2 and `fasteners` were viable too; `portalocker.Lock` also leaves
+the file behind, but filelock is smaller and has the exact flag this semantics needs.
+
+### Consequences
+
+**Good**: the platform branch in `workspace_lock.py` is gone; a killed holder still releases
+the lease (proved by the existing `test_a_killed_daemon_is_respawned_by_the_reader`); the lock
+file still survives release, now guaranteed by the library rather than by hand.
+
+**Bad**: one more small dependency. `test_the_lock_file_survives_release` exists solely so a
+future bump that drops or renames `preserve_lock_file` fails loudly instead of silently
+reintroducing the unlink race.
+
+## ADR-032 (2026-11-29): writer liveness is a process probe, not a heartbeat row
+
+**Status**: Accepted (implements ISS-030 and ISS-031; renames `get_status.writer_heartbeat_age_s`)
+
+### Context
+
+`WriterRuntime` started a `writer-heartbeat` thread that rewrote `meta.writer_pid` and
+`meta.writer_heartbeat` every 5 s. Each beat opened a fresh connection via `db.connect`, which
+logs `db open` at DEBUG — 1,158 of 1,270 `db open` lines in a 9,199-line `writer.log`, cycling
+the 5 MB file roughly daily (ISS-030). Separately, `meta.writer_started_at` was written but
+never read (ISS-031). Readers never gated behaviour on the heartbeat; only the no-daemon
+`get_status` fallback read it.
+
+### Decision
+
+The heartbeat thread and `db.WRITER_HEARTBEAT_KEY` are gone. The runtime publishes
+`meta.writer_pid` and `meta.writer_started_at` once at startup and blanks the pid at shutdown.
+`runtime.writer_state` reports `writer_ok` from a `parent_watch.watch_process(pid)` probe (only
+when a pid row exists) and `writer_age_s` as uptime from `writer_started_at`. The
+`stale_after_s` parameter is dropped. `get_status.writer_heartbeat_age_s` becomes `writer_age_s`;
+`heartbeat_s` stays and still governs the sidecar session lease (`client.py`, `daemon.py`), so
+the option is unchanged.
+
+### Consequences
+
+**Good**: no periodic DB access, so the log flood and the daily rotation both stop. Liveness is
+a real process check rather than a timestamp comparison, so a crashed writer that left its row
+behind now reads as not-ok. `writer_age_s` measures uptime, which is what the number actually is
+once the heartbeat is gone.
+
+**Bad**: a `get_status` fallback now costs one process probe per call (a few ms). The status
+field was renamed pre-release (NOTES records the project has no published tag), so no
+migration is needed; `docs/CHANGELOG.md` lists it under "Changed".

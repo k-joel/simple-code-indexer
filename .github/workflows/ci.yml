@@ -17,8 +17,10 @@ jobs:
       fail-fast: false
       matrix:
         # Windows is not optional: pythonw.exe, CREATE_NO_WINDOW and named pipes
-        # are all win32-only code paths the suite exercises.
-        os: [ubuntu-latest, windows-latest]
+        # are all win32-only code paths the suite exercises. macOS is here
+        # because psutil makes Process.exe() work there, which is the only way
+        # ancestor_install_dirs / the venv-trampoline check can be verified.
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5

@@ -431,9 +431,8 @@ _SQLITE_VEC_STORE_KEY = "sqlite_vec_store"
 _SQLITE_VEC_DIM_KEY = "sqlite_vec_dim"
 _LABEL_SEQ_KEY = "vector_label_seq"
 
-# Writer liveness, updated by the writer runtime and read by readers without an RPC.
+# Writer liveness, written once at startup and read by readers without an RPC.
 WRITER_PID_KEY = "writer_pid"
-WRITER_HEARTBEAT_KEY = "writer_heartbeat"
 WRITER_STARTED_AT_KEY = "writer_started_at"
 
 _IDENTITY_KEYS = {

@@ -48,6 +48,19 @@ def test_acquire_is_idempotent_and_release_is_safe(tmp_path: Path) -> None:
     lock.release()
 
 
+def test_the_lock_file_survives_release(tmp_path: Path) -> None:
+    """The lease must never delete its own file: two writers would then be
+    able to lock different inodes of the same path. `preserve_lock_file` is
+    what guarantees this, so a dependency bump that drops it fails here."""
+    path = tmp_path / "index.db.lock"
+    lock = WorkspaceLock(tmp_path / "index.db")
+
+    lock.acquire()
+    lock.release()
+
+    assert path.exists()
+
+
 def test_server_refuses_a_second_writer(tmp_path: Path) -> None:
     first = server._acquire_workspace_lock(tmp_path / "index.db")
     try:

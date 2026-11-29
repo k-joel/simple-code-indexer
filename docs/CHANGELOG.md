@@ -272,6 +272,14 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
 
 ### Changed
 
+- **`get_status.writer_heartbeat_age_s` is now `writer_age_s`** (ADR-032). The writer no longer
+  refreshes `meta` on a timer, so the field reports writer uptime from
+  `meta.writer_started_at` instead of the age of a heartbeat row; `writer_ok` now comes from a
+  real process probe on `writer_pid`.
+- **The writer lease and process inspection use libraries instead of hand-written platform
+  branches** (ADR-030, ADR-031): `workspace_lock.FileLock` wraps `filelock` with
+  `preserve_lock_file=True`, and `parent_watch` uses `psutil` for the process table, liveness
+  and executable paths. Neither has a `sys.platform` branch any more.
 - **BREAKING:** **`setup.harnesses` rows are `name` + `scope` only** (ADR-029). The global config no
   longer records entry paths or workspace pins — `config`/`workspace` fields are ignored on load and
   stripped on the next write — and uninstall / `--install-only` re-derive the entry files from the
@@ -502,6 +510,12 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
 
 ### Fixed
 
+- **Harness install-directory detection and venv-trampoline skipping work on macOS** (ISS-032,
+  ADR-030). The executable path now comes from `psutil.Process.exe()` instead of
+  `/proc/<pid>/exe`, so `ancestor_install_dirs` and the trampoline check stop being no-ops there.
+- **`writer.log` no longer fills with a `db open` line every 5 s** (ISS-030, ADR-032). The
+  heartbeat loop that opened the index on a timer is gone — 1,158 of 1,270 `db open` lines in a
+  9,199-line log came from it, cycling the 5 MB file roughly daily.
 - A Cursor entry written by `cursor --add-mcp` is now removed correctly: plugin removal strips the
   entry under the CLI root key (`mcp.servers` in the profile settings file) as well as the config
   root key, so a CLI-written entry no longer survives uninstall and record pruning.

@@ -20,6 +20,11 @@ Processes that merely happened to start the harness (shells, terminal hosts,
 ``explorer.exe``) are deliberately not watched: closing a terminal must not
 stop a detached session. Set ``SIMPLE_CI_PARENT_WATCH=0`` to disable the
 watchdog entirely (debugging, tests of the serving loop).
+
+Process inspection is psutil on every platform. One implementation replaces the
+former Win32 Toolhelp + ``ps``/``/proc`` pair, PID reuse is detected by
+``(pid, create_time)`` everywhere (Windows previously had no guard), and
+executable images resolve on macOS, where ``/proc`` does not exist.
 """
 
 from __future__ import annotations
@@ -27,12 +32,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import subprocess
 import sys
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
+
+import psutil
 
 logger = logging.getLogger("simple_code_indexer")
 
@@ -134,209 +140,57 @@ class ProcessRef(Protocol):
 
 @dataclass(slots=True)
 class WatchedProcess:
-    """A process snapshot; liveness is immune to PID reuse where possible."""
+    """A process snapshot; liveness is immune to PID reuse where psutil can tell."""
 
     pid: int
     name: str
-    _handle: int | None = None
-    _start_marker: str | None = None
+    _process: psutil.Process | None = None
 
     def alive(self) -> bool:
         return _alive(self)
 
     def close(self) -> None:
-        handle, self._handle = self._handle, None
-        if handle is not None:
-            _close_handle(handle)
+        # psutil holds no OS handle between calls, so there is nothing to free.
+        self._process = None
 
     def describe(self) -> str:
         return f"{self.pid} ({self.name})" if self.name else str(self.pid)
 
 
-if sys.platform == "win32":
-    import ctypes
-    from ctypes import wintypes
+def _process_table() -> dict[int, tuple[int, str]]:
+    """pid -> (parent pid, executable name) from one process scan."""
+    table: dict[int, tuple[int, str]] = {}
+    for process in psutil.process_iter(["ppid", "name"]):
+        info = process.info
+        ppid = info.get("ppid")
+        name = info.get("name")
+        if ppid is None or not name:
+            continue
+        table[process.pid] = (int(ppid), str(name))
+    return table
 
-    _SYNCHRONIZE = 0x00100000
-    _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    _WAIT_TIMEOUT = 0x00000102
-    _TH32CS_SNAPPROCESS = 0x00000002
-    _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
-    class _ProcessEntry32(ctypes.Structure):
-        _fields_ = [
-            ("dwSize", wintypes.DWORD),
-            ("cntUsage", wintypes.DWORD),
-            ("th32ProcessID", wintypes.DWORD),
-            ("th32DefaultHeapID", ctypes.c_size_t),
-            ("th32ModuleID", wintypes.DWORD),
-            ("cntThreads", wintypes.DWORD),
-            ("th32ParentProcessID", wintypes.DWORD),
-            ("pcPriClassBase", ctypes.c_long),
-            ("dwFlags", wintypes.DWORD),
-            ("szExeFile", wintypes.WCHAR * 260),
-        ]
+def _alive(process: WatchedProcess) -> bool:
+    """Live and not a zombie; a process we cannot query counts as gone.
 
-    _KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    _KERNEL32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-    _KERNEL32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-    _KERNEL32.Process32FirstW.argtypes = [
-        wintypes.HANDLE,
-        ctypes.POINTER(_ProcessEntry32),
-    ]
-    _KERNEL32.Process32FirstW.restype = wintypes.BOOL
-    _KERNEL32.Process32NextW.argtypes = [
-        wintypes.HANDLE,
-        ctypes.POINTER(_ProcessEntry32),
-    ]
-    _KERNEL32.Process32NextW.restype = wintypes.BOOL
-    _KERNEL32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    _KERNEL32.OpenProcess.restype = wintypes.HANDLE
-    _KERNEL32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-    _KERNEL32.WaitForSingleObject.restype = wintypes.DWORD
-    _KERNEL32.CloseHandle.argtypes = [wintypes.HANDLE]
-    _KERNEL32.CloseHandle.restype = wintypes.BOOL
-    _KERNEL32.QueryFullProcessImageNameW.argtypes = [
-        wintypes.HANDLE,
-        wintypes.DWORD,
-        wintypes.LPWSTR,
-        ctypes.POINTER(wintypes.DWORD),
-    ]
-    _KERNEL32.QueryFullProcessImageNameW.restype = wintypes.BOOL
-
-    def _process_table() -> dict[int, tuple[int, str]]:
-        """pid -> (parent pid, executable name) from one Toolhelp snapshot."""
-        snapshot = _KERNEL32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
-        if snapshot == _INVALID_HANDLE_VALUE:
-            return {}
-        try:
-            entry = _ProcessEntry32()
-            entry.dwSize = ctypes.sizeof(_ProcessEntry32)
-            table: dict[int, tuple[int, str]] = {}
-            if not _KERNEL32.Process32FirstW(snapshot, ctypes.byref(entry)):
-                return table
-            while True:
-                table[int(entry.th32ProcessID)] = (
-                    int(entry.th32ParentProcessID),
-                    entry.szExeFile,
-                )
-                if not _KERNEL32.Process32NextW(snapshot, ctypes.byref(entry)):
-                    return table
-        finally:
-            _KERNEL32.CloseHandle(snapshot)
-
-    def _open_handle(pid: int) -> int | None:
-        handle = _KERNEL32.OpenProcess(
-            _SYNCHRONIZE | _PROCESS_QUERY_LIMITED_INFORMATION, False, pid
-        )
-        return int(handle) if handle else None
-
-    def _alive(process: WatchedProcess) -> bool:
-        if process._handle is None:
+    ``is_running()`` compares ``(pid, create_time)``, so a recycled pid reads as
+    gone. It reports a zombie as running, which is why the status check is here.
+    """
+    if process._process is None:
+        return False
+    try:
+        if not process._process.is_running():
             return False
-        return _KERNEL32.WaitForSingleObject(process._handle, 0) == _WAIT_TIMEOUT
+        return process._process.status() != psutil.STATUS_ZOMBIE
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return False
 
-    def _start_marker(pid: int) -> str | None:
-        return None
 
-    def _image_path(pid: int) -> str | None:
-        """Full executable path, when the process is still queryable."""
-        handle = _KERNEL32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if not handle:
-            return None
-        try:
-            size = wintypes.DWORD(32768)
-            buffer = ctypes.create_unicode_buffer(size.value)
-            if not _KERNEL32.QueryFullProcessImageNameW(
-                handle, 0, buffer, ctypes.byref(size)
-            ):
-                return None
-            return buffer.value
-        finally:
-            _KERNEL32.CloseHandle(handle)
-
-    def _executable_path(pid: int) -> str | None:
-        """Executable image of one process, for install-directory detection."""
-        return _image_path(pid)
-
-    def _close_handle(handle: int) -> None:
-        _KERNEL32.CloseHandle(handle)
-
-else:
-
-    def _process_table() -> dict[int, tuple[int, str]]:
-        """pid -> (parent pid, command name) via one ``ps`` call."""
-        try:
-            result = subprocess.run(
-                ["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "comm="],
-                capture_output=True,
-                text=True,
-                timeout=5.0,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return {}
-        table: dict[int, tuple[int, str]] = {}
-        for line in result.stdout.splitlines():
-            parts = line.split(None, 2)
-            if len(parts) < 3:
-                continue
-            try:
-                pid = int(parts[0])
-                ppid = int(parts[1])
-            except ValueError:
-                continue
-            table[pid] = (ppid, parts[2].strip())
-        return table
-
-    def _proc_stat(pid: int) -> tuple[str, str] | None:
-        """(state, start time) from /proc; None where /proc is unavailable."""
-        try:
-            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-        except OSError:
-            return None
-        fields = stat.rpartition(")")[2].split()
-        if len(fields) <= 19:
-            return None
-        return fields[0], fields[19]
-
-    def _start_marker(pid: int) -> str | None:
-        """Linux start time (jiffies since boot); PID reuse changes it."""
-        entry = _proc_stat(pid)
-        return entry[1] if entry is not None else None
-
-    def _image_path(pid: int) -> str | None:
-        # uv typically execs the venv interpreter on POSIX: no trampoline.
-        return None
-
-    def _executable_path(pid: int) -> str | None:
-        """Linux exposes the image behind /proc; macOS has no portable equivalent."""
-        try:
-            return os.readlink(f"/proc/{pid}/exe")
-        except OSError:
-            return None
-
-    def _open_handle(pid: int) -> None:
-        return None
-
-    def _alive(process: WatchedProcess) -> bool:
-        entry = _proc_stat(process.pid)
-        if entry is not None:
-            state, start = entry
-            if state in {"Z", "X"}:
-                # Exited but not reaped: kill(pid, 0) still succeeds.
-                return False
-            if process._start_marker is not None and start != process._start_marker:
-                return False
-        try:
-            os.kill(process.pid, 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-        return True
-
-    def _close_handle(handle: int) -> None:
+def _executable_path(pid: int) -> str | None:
+    """Executable image of one process, for install-directory detection."""
+    try:
+        return psutil.Process(pid).exe()
+    except (psutil.Error, OSError):
         return None
 
 
@@ -369,8 +223,8 @@ def _is_plumbing(name: str) -> bool:
 
 
 def _is_trampoline(pid: int) -> bool:
-    """True for a venv `python.exe` redirector (uv spawns one on Windows)."""
-    path = _image_path(pid)
+    """True for a venv `python` redirector (uv spawns one on Windows)."""
+    path = _executable_path(pid)
     if path is None:
         return False
     return "\\scripts\\python" in path.replace("/", "\\").lower()
@@ -378,12 +232,11 @@ def _is_trampoline(pid: int) -> bool:
 
 def watch_process(pid: int, name: str = "") -> WatchedProcess | None:
     """Snapshot one process for liveness polling; None when already gone."""
-    process = WatchedProcess(
-        pid,
-        name,
-        _handle=_open_handle(pid),
-        _start_marker=_start_marker(pid),
-    )
+    try:
+        snapshot: psutil.Process | None = psutil.Process(pid)
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        snapshot = None
+    process = WatchedProcess(pid, name, _process=snapshot)
     return process if process.alive() else None
 
 
@@ -451,8 +304,7 @@ def ancestor_install_dirs(
     A harness that spawns stdio children without a cwd hands them its own
     installation directory as the process cwd. Workspace resolution compares the
     cwd against these directories to tell an editor install from a project. The
-    name is the ancestor's process name, for the diagnostic; macOS has no
-    portable image path, so the comparison is simply unavailable there.
+    name is the ancestor's process name, for the diagnostic.
     """
     table = _process_table() if table is None else table
     found: list[tuple[Path, str]] = []
