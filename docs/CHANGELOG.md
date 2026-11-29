@@ -118,6 +118,18 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
 ---
 ## [Unreleased]
 
+### Fixed
+
+- **`setup` no longer crashes on a tool environment installed before a dependency was
+  added.** An editable install keeps the dependency set it was created with, so a dependency
+  added to the checkout later (most recently `psutil`, which broke `setup` with
+  `ModuleNotFoundError` inside `parent_watch`) was simply absent. When the receipt already
+  matched, `ensure_tool` returned early without installing anything, so a re-run could never fix
+  it. Setup now syncs the checkout's declared dependencies into the live environment
+  (`uv pip install --python …`, which never rewrites the running console script) before it
+  returns, and fails loudly with the `uv tool install …` command to run from outside when the
+  sync cannot repair the environment.
+
 ### Added
 
 - **Four more harnesses**: Hermes Agent (`~/.hermes/config.yaml`, `mcp_servers`), OpenClaw

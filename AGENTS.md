@@ -70,6 +70,9 @@ Do this before calling work done: **`ruff check` → `pyright` → `pytest`**.
 
 On this host use `uv run pytest -p no:cacheprovider --basetemp <writable dir>` (see NOTES.md).
 
+This host's shell is PowerShell, which has no heredocs (`<<'EOF'`) — write the text to a file
+(`write_file` into `$COMMANDCODE_SCRATCHPAD`) and pass it with `git commit -F <file>`.
+
 After editing Python: `uv run ruff check --fix <file> && uv run ruff format <file>`, then re-run pyright on changed files.
 
 ## Layout

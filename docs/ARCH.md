@@ -743,7 +743,15 @@ setup` and for a harness entry). Such a run cannot reinstall it — uv rewrites 
 console script and Windows refuses to overwrite the running executable image —
 so it returns early when `install.environment_satisfies()` reads the wanted
 editable link or pinned version off the receipt, and otherwise raises with the
-`uv tool install …` command to run from outside. Every other reinstall replaces
+`uv tool install …` command to run from outside. Before returning, it calls
+`install.refresh_dependencies()`: the receipt proves which *flavour* is installed,
+never that its *dependency set* is current, so the declared requirements (the
+checkout's `pyproject.toml`, or the installed distribution's metadata for a
+pinned spec) are written into the live environment with
+`uv pip install --python <env>/…/python …`. That is the only install that works
+from inside the environment because it never touches the console script (a no-op
+when nothing is missing), and a failed sync raises rather than letting setup die
+later at the first import of a module it needed. Every other reinstall replaces
 the package **in place**, never with `--force` (which deletes the environment
 first and fails while any reader holds `Scripts\python.exe`).
 `install.entrypoint_present()` gates `--force` to its one useful case: a shim in

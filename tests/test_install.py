@@ -480,6 +480,161 @@ def test_ensure_tool_reinstalls_in_place_when_not_running_from_the_env(
     assert ["/uv", "tool", "install", "--editable", str(tmp_path)] in runner.calls
 
 
+def test_declared_requirements_reads_a_checkout_pyproject(tmp_path: Path) -> None:
+    """The live checkout is the truth for an editable install."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "x"\ndependencies = ["psutil>=7.2.2", "filelock>=3.30"]\n',
+        encoding="utf-8",
+    )
+
+    assert install.declared_requirements(str(tmp_path)) == [
+        "psutil>=7.2.2",
+        "filelock>=3.30",
+    ]
+
+
+def test_declared_requirements_is_empty_for_an_unreadable_spec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Never invent requirements: an unreadable source means no work to do."""
+    (tmp_path / "pyproject.toml").write_text("not toml [", encoding="utf-8")
+
+    assert install.declared_requirements(str(tmp_path)) == []
+
+    def missing(_name: str) -> list[str]:
+        raise install.importlib.metadata.PackageNotFoundError
+
+    monkeypatch.setattr(install.importlib.metadata, "requires", missing)
+    assert install.declared_requirements("simple-code-indexer==9.9.9") == []
+
+
+def test_refresh_dependencies_installs_the_declared_list(tmp_path: Path) -> None:
+    """The fix for a drifted environment: write the deps into the live env."""
+    runner = FakeRunner()
+    runner.tool_dir = str(tmp_path / "tools")
+    (tmp_path / "tools" / install.TOOL_NAME).mkdir(parents=True)
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "x"\ndependencies = ["psutil>=7.2.2"]\n',
+        encoding="utf-8",
+    )
+
+    assert (
+        install.refresh_dependencies(
+            runner, spec=str(tmp_path), output=lambda _: None, platform="linux"
+        )
+        is True
+    )
+
+    python = tmp_path / "tools" / install.TOOL_NAME / "bin" / "python"
+    assert [
+        "/uv",
+        "pip",
+        "install",
+        "--python",
+        str(python),
+        "psutil>=7.2.2",
+    ] in runner.calls
+    assert not any(call[1:3] == ["tool", "install"] for call in runner.calls)
+
+
+def test_refresh_dependencies_is_a_noop_without_a_tool_environment(
+    tmp_path: Path,
+) -> None:
+    """A first install has nothing to sync; ensure_tool creates the env."""
+    runner = FakeRunner()
+    runner.tool_dir = str(tmp_path / "tools")
+
+    assert (
+        install.refresh_dependencies(
+            runner, spec=str(tmp_path), output=lambda _: None, platform="linux"
+        )
+        is True
+    )
+    assert runner.calls == [] or all(
+        call[1:3] != ["pip", "install"] for call in runner.calls
+    )
+
+
+def test_refresh_dependencies_reports_a_failed_install(tmp_path: Path) -> None:
+    """A failed sync is visible, not silent: the caller decides what to do."""
+    runner = FakeRunner()
+    runner.tool_dir = str(tmp_path / "tools")
+    (tmp_path / "tools" / install.TOOL_NAME).mkdir(parents=True)
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "x"\ndependencies = ["psutil>=7.2.2"]\n',
+        encoding="utf-8",
+    )
+    runner.result = CommandResult(1, "", "no network")
+    messages: list[str] = []
+
+    assert (
+        install.refresh_dependencies(
+            runner, spec=str(tmp_path), output=messages.append, platform="linux"
+        )
+        is False
+    )
+    assert any("no network" in message for message in messages)
+
+
+def test_ensure_tool_syncs_dependencies_instead_of_only_returning_early(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ISS-033: a matching receipt must not hide a missing dependency.
+
+    The editable link proves the package is current, not that the environment
+    has every dependency the checkout declares; without the sync, setup dies
+    at the first import of the module that needs one.
+    """
+    monkeypatch.setattr(install, "running_from_env", lambda _root, **_kw: True)
+    root = _env_with_receipt(
+        tmp_path,
+        f'[tool]\nrequirements = [{{ name = "{install.TOOL_NAME}", '
+        f'editable = "{tmp_path.as_posix()}" }}]\n',
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "x"\ndependencies = ["psutil>=7.2.2"]\n',
+        encoding="utf-8",
+    )
+    runner = FakeRunner()
+    runner.tool_dir = str(tmp_path / "tools")
+
+    assert (
+        install.ensure_tool(
+            runner, spec=str(tmp_path), editable=True, output=lambda _: None
+        )
+        == root
+    )
+
+    assert any(call[1:3] == ["pip", "install"] for call in runner.calls)
+    assert not any(call[1:3] == ["tool", "install"] for call in runner.calls)
+
+
+def test_ensure_tool_fails_loudly_when_the_sync_cannot_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Silently continuing would reproduce the crash this change prevents."""
+    monkeypatch.setattr(install, "running_from_env", lambda _root, **_kw: True)
+    _env_with_receipt(
+        tmp_path,
+        f'[tool]\nrequirements = [{{ name = "{install.TOOL_NAME}", '
+        f'editable = "{tmp_path.as_posix()}" }}]\n',
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "x"\ndependencies = ["psutil>=7.2.2"]\n',
+        encoding="utf-8",
+    )
+    runner = FakeRunner()
+    runner.tool_dir = str(tmp_path / "tools")
+    runner.result = CommandResult(1, "", "no network")
+
+    with pytest.raises(ConfigError) as excinfo:
+        install.ensure_tool(
+            runner, spec=str(tmp_path), editable=True, output=lambda _: None
+        )
+
+    assert "missing dependencies" in str(excinfo.value)
+
+
 def test_remove_tool_is_a_noop_when_absent(tmp_path: Path) -> None:
     runner = FakeRunner()
     runner.tool_dir = str(tmp_path / "tools")

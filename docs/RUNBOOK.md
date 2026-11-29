@@ -536,6 +536,11 @@ Installs this checkout as a **uv tool** and links it, so the harnesses you alrea
 **Troubleshooting**
 
 - **`No source checkout found; installing the published wheel.`**: nothing to link, so this run silently took the wheel path. If you meant dev, pass `--repo-root <repo>`.
+- **`ModuleNotFoundError: No module named '<dep>'` from inside setup**: the tool environment predates that dependency (it was added to `pyproject.toml` after the environment was created) and `ensure_tool` used to return early on a matching receipt. It is fixed: the wizard now syncs the declared dependencies into the live environment with `uv pip install --python <env>/…/python` before returning, so re-run `setup`. To repair the environment by hand without rebuilding it:
+  ```
+  $envDir = Join-Path $(uv tool dir) 'simple-code-indexer'
+  uv pip install --python (Join-Path $envDir 'Scripts\python.exe') -e $repoDir
+  ```
 - **`uv tool install failed for <spec>`**: uv printed the build log above the error. Fix the build first; the resolver is usually a `pyproject.toml`/`uv.lock` mismatch.
 - **`error: Executable already exists: simple-code-indexer.exe (use --force to overwrite)`**: a previous environment was removed but its shim survived in `uv tool dir --bin`, so `uv tool list` says "No tools installed". `install` detects the shim and passes `--force` by itself; if you hit this from a raw `uv tool install`, delete the leftover shim (or add `--force`) and re-run step 2.
 - **`error: failed to remove file ...\Scripts\simple-code-indexer.exe: ... being used by another process (os error 32)`** or **`error: failed to remove directory ...\Scripts: Access is denied (os error 5)`**: uv tried to rewrite the tool environment while a process was running from it. `uvx simple-code-indexer setup` is the normal cause (uvx runs setup from inside the environment); `ensure_tool` now detects that, skips when the receipt already matches, and otherwise prints the `uv tool install …` line to run from outside. If the installer refuses because *another* process holds the shim, stop that process first (`get_status`, `daemon.json`). `uninstall` handles the same lock: when it detects it is running from that environment on Windows, it removes everything else and prints `uv tool uninstall simple-code-indexer` to run once the process exits.

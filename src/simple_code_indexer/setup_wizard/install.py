@@ -12,6 +12,11 @@ The environment root does not depend on the flavour, so the entry never changes:
   switch, and the one flavour that survives deleting the checkout.
 
 Only ``uv-receipt.toml`` records which is installed.
+
+A run that is *itself* executing out of the environment cannot reinstall it, so
+it syncs the checkout's declared dependencies in place with ``uv pip install``.
+The receipt proves which flavour is installed, not that its dependency set is
+current.
 """
 
 from __future__ import annotations
@@ -154,6 +159,77 @@ def environment_satisfies(root: Path, spec: str, *, editable: bool) -> bool:
         return False
 
 
+def declared_requirements(spec: str | None) -> list[str]:
+    """The dependency list this run installs, from the nearest source.
+
+    A directory spec is the live checkout, so its ``pyproject.toml`` is the
+    truth; a pinned spec has no checkout, so the installed distribution's
+    metadata is. Empty when neither can be read.
+    """
+    if spec is not None and Path(spec).is_dir():
+        try:
+            document = tomllib.loads(
+                (Path(spec) / "pyproject.toml").read_text(encoding="utf-8")
+            )
+        except (OSError, tomllib.TOMLDecodeError):
+            return []
+        project = document.get("project")
+        dependencies = (
+            project.get("dependencies") if isinstance(project, dict) else None
+        )
+        if not isinstance(dependencies, list):
+            return []
+        return [item for item in dependencies if isinstance(item, str)]
+    try:
+        return list(importlib.metadata.requires(TOOL_NAME) or [])
+    except importlib.metadata.PackageNotFoundError:
+        return []
+
+
+def refresh_dependencies(
+    runner: Runner,
+    *,
+    spec: str | None,
+    output,
+    platform: str = sys.platform,
+) -> bool:
+    """Reconcile an existing environment with the dependencies this run needs.
+
+    ``uv tool install`` cannot run from inside the environment it would replace
+    (see ``ensure_tool``), and the receipt only records the flavour — an editable
+    link installed before a dependency was added keeps the old dependency set and
+    dies at the first import of the new module. ``uv pip install`` writes into
+    the live environment and never rewrites the console script, so it is the one
+    sync that works while this process holds the interpreter; it is a no-op when
+    nothing is missing.
+
+    Returns False only when uv ran and failed; an absent environment or an
+    unreadable requirement list has nothing to sync and reports success.
+    """
+    root = tool_env_root(runner)
+    if root is None:
+        return True
+    requirements = declared_requirements(spec)
+    if not requirements:
+        return True
+    if platform == "win32":
+        python = root / "Scripts" / "python.exe"
+    else:
+        python = root / "bin" / "python"
+    uv = runner.which("uv") or "uv"
+    output("Checking the tool environment's dependencies ...")
+    result = runner.run(
+        [uv, "pip", "install", "--python", str(python), *requirements],
+        timeout=TOOL_TIMEOUT_S,
+    )
+    if result.returncode != 0:
+        for stream in (result.stdout, result.stderr):
+            if stream.strip():
+                output(stream.strip())
+        return False
+    return True
+
+
 def ensure_uv(runner: Runner, *, output) -> str | None:
     """Find `uv`, installing it from astral.sh when missing.
 
@@ -216,8 +292,10 @@ def ensure_tool(
     rewrites the console script and Windows refuses to overwrite the running
     executable image, and ``--force`` additionally deletes an environment whose
     ``Scripts\\python.exe`` is open. When the receipt already matches the
-    request there is nothing to do, so such a run returns early; otherwise it
-    reports the command to run from outside rather than failing on a lock.
+    request, the package itself is current, so this run syncs the declared
+    dependencies into the live environment (``refresh_dependencies``) and
+    returns; otherwise it reports the command to run from outside rather than
+    failing on a lock.
 
     Every other install replaces the package **in place**, never with
     ``--force``: that flag deletes the environment directory first, which also
@@ -242,6 +320,14 @@ def ensure_tool(
     env_present = root is not None
     if root is not None and running_from_env(root):
         if environment_satisfies(root, spec, editable=editable):
+            if not refresh_dependencies(
+                runner, spec=spec, output=output, platform=sys.platform
+            ):
+                raise ConfigError(
+                    f"{root} is missing dependencies and could not be repaired.\n"
+                    f"Run this from outside: uv tool install "
+                    f"{'--editable ' if editable else ''}{spec}"
+                )
             output(f"Already installed ({spec}); keeping the running environment.")
             return root
         raise ConfigError(
