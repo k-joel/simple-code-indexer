@@ -92,6 +92,25 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Release notes from docs/CHANGELOG.md
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY' > release-notes.md
+          import os, pathlib, re
+          version = os.environ["TAG"].removeprefix("v")
+          text = pathlib.Path("docs/CHANGELOG.md").read_text(encoding="utf-8")
+          match = re.search(
+              rf"^## \[{re.escape(version)}\][^\n]*\n.*?(?=^## |^\[|\Z)", text, re.M | re.S
+          )
+          assert match, f"no changelog section for {version}"
+          print(match.group(0).strip())
+          PY
+
       - name: Download distributions
         uses: actions/download-artifact@v8
         with:
@@ -102,4 +121,4 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           files: dist/*
-          generate_release_notes: true
+          body_path: release-notes.md
