@@ -1,6 +1,6 @@
 [project]
 name = "simple-code-indexer"
-version = "0.1.0"
+version = "0.1.1"
 description = "Local-first MCP server for hybrid lexical + semantic code search, re-indexed on every save (SQLite/FTS5 + sqlite-vec)"
 readme = "README.pypi.md"
 authors = [
