@@ -854,8 +854,9 @@ and `cmd` on Windows is the shell.
 `HarnessSpec.detection()` resolves the plugin's binary, runs it with `PROBE_ARGS` (default `--version`)
 under a 10 s cap, and treats a zero exit as the strong signal (`cli`). A binary that is merely on `PATH`
 is the weaker `binary`, and a present directory under `HOME_DIRS` is `dir`. The three are **ORed**, never
-exclusive, and the winning reason is shown in the menu (`— detected: cursor --version` / `— detected:
-config dir .cursor`) and by `setup --harnesses`. Plugins may override `PROBE_ARGS`; declaring a binary is
+exclusive. The harness menu shows only a green `— detected`; the winning reason (`cli: cursor
+--version`, `binary: cursor on PATH`, `dir: config dir .cursor`) is reported by `setup --harnesses`.
+Plugins may override `PROBE_ARGS`; declaring a binary is
 opt-in, so a client whose executable is a GUI that would open a window on `--version` declares none
 (Claude Desktop, Zed) and is detected by directory. The probe lives in `harnesses/_probe.py` behind a
 `Runnable` protocol (`which`/`run`), so the wizard's `provision.Runner` and its test fake drop in with no

@@ -18,6 +18,7 @@ wheels/
 .mimocode/
 .commandcode/
 .kilo/
+skills-lock.json
 
 # Index database + local config (SQLite WAL)
 .simple-ci/

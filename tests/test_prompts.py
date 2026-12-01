@@ -33,11 +33,14 @@ class FakeQuestionary:
         self.password_answer = password
         self.calls: list[tuple[str, Any, dict[str, Any]]] = []
 
-    def Choice(self, title: str, value: Any, checked: bool = False) -> dict[str, Any]:
+    def Choice(self, title: Any, value: Any, checked: bool = False) -> dict[str, Any]:
         return {"title": title, "value": value, "checked": checked}
 
     def Separator(self, text: str = "") -> dict[str, Any]:
         return {"separator": text}
+
+    def Style(self, rules: Any) -> dict[str, Any]:
+        return {"rules": rules}
 
     def select(self, message: str, **kwargs: Any) -> FakeQuestion:
         self.calls.append(("select", message, kwargs))
@@ -166,6 +169,12 @@ def test_harness_multi_offers_the_two_shortcut_rows(monkeypatch) -> None:
     assert choices[1]["title"] == "Unselect all"
     assert choices[2] == {"separator": ""}
     assert [choice["checked"] for choice in choices[3:]] == [True, False]
+    assert choices[3]["title"] == "a (a)"
+    assert choices[4]["title"] == [
+        ("", "b (b)"),
+        ("class:detected", " — detected"),
+    ]
+    assert kwargs["style"] == {"rules": [("detected", "fg:green")]}
 
 
 def test_select_all_detected_returns_the_detected_set(monkeypatch) -> None:
@@ -204,3 +213,5 @@ def test_harness_multi_falls_back_to_numbered_answers() -> None:
     assert prompter.ask_harness_multi("which", ["a", "b", "c"]) == []
     assert prompter.ask_harness_multi("which", ["a", "b", "c"]) == [0, 2]
     assert any("Select all detected" in line for line in output)
+    assert "  3. c — detected" in output
+    assert not any(line.startswith("  1. a — detected") for line in output)

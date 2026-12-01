@@ -29,7 +29,6 @@ from simple_code_indexer.harnesses import (
     Scope,
     load_harnesses,
 )
-from simple_code_indexer.harnesses._probe import Detection
 from simple_code_indexer.setup_wizard import (
     catalog,
     entries,
@@ -111,17 +110,6 @@ def _pinned(
 ) -> list[str]:
     """The argv an entry for `spec` carries; delegates to the one builder."""
     return entries.launch_argv(spec, command, scope, workspace)
-
-
-def _detection_suffix(found: Detection | None) -> str:
-    """The menu label's reason, so an ORed fallback is never silent.
-
-    `cli` means the binary answered its probe; `dir` means only a config
-    directory was found, which is all an extension-only harness can offer.
-    """
-    if found is None:
-        return ""
-    return f" — detected: {found.detail}"
 
 
 def _detection_table(specs: list[HarnessSpec], home: Path, runner: object) -> list[str]:
@@ -1313,10 +1301,7 @@ class Wizard:
             # Preselect what is both recorded and detected: the list is a saved
             # selection, and a harness that is gone has been pruned above.
             default = [index for index in detected if specs[index].name in recorded]
-            labels = [
-                f"{spec.label} ({spec.name})" + _detection_suffix(detections[index])
-                for index, spec in enumerate(specs)
-            ]
+            labels = [f"{spec.label} ({spec.name})" for spec in specs]
             selected = self._ask_harness_multi(
                 "Install the MCP server for which harnesses?",
                 labels,

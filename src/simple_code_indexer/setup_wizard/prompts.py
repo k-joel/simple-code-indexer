@@ -19,6 +19,19 @@ _DISABLE_ENV = "SIMPLE_CI_NO_TUI"
 
 _SELECT_DETECTED = "__select_detected__"
 _UNSELECT_ALL = "__unselect_all__"
+_DETECTED_SUFFIX = " — detected"
+_DETECTED_STYLE = [("detected", "fg:green")]
+
+
+def _harness_title(label: str, detected: bool) -> str | list[tuple[str, str]]:
+    """The choice title; a detected row gets a green marker.
+
+    questionary renders a list-formatted title token by token, so the suffix
+    can be green while the label keeps the row's normal highlight style.
+    """
+    if not detected:
+        return label
+    return [("", label), ("class:detected", _DETECTED_SUFFIX)]
 
 
 def _resolve_harness_answer(
@@ -229,10 +242,18 @@ class Prompter:
                 prompter.Separator(),
             ]
             choices.extend(
-                prompter.Choice(title=label, value=index, checked=index in set(default))
+                prompter.Choice(
+                    title=_harness_title(label, index in detected),
+                    value=index,
+                    checked=index in set(default),
+                )
                 for index, label in enumerate(options)
             )
-            answer = prompter.checkbox(question, choices=choices).ask()
+            answer = prompter.checkbox(
+                question,
+                choices=choices,
+                style=prompter.Style(_DETECTED_STYLE),
+            ).ask()
             if answer is None:
                 raise KeyboardInterrupt
             return _resolve_harness_answer(answer, detected)
@@ -240,7 +261,8 @@ class Prompter:
         self.say(f"  all. {select_all_hint}")
         self.say(f"  none. {unselect_all_hint}")
         for index, label in enumerate(options, start=1):
-            self.say(f"  {index}. {label}")
+            suffix = _DETECTED_SUFFIX if index - 1 in detected else ""
+            self.say(f"  {index}. {label}{suffix}")
         hint = ", ".join(str(item + 1) for item in default) or "none"
         while True:
             answer = (

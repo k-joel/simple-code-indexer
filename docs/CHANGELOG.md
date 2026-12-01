@@ -140,9 +140,9 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
 - **Harness detection probes the client's CLI** (ADR-025). The wizard runs `<binary> --version`
   (10 s cap, overridable per plugin with `PROBE_ARGS`) and treats a zero exit as installed; a
   binary merely on `PATH` and a present config directory remain weaker fallbacks, so
-  extension-only and GUI clients are still offered. The menu says which signal won —
-  `— detected: cursor --version` versus `— detected: config dir .cursor`. A config directory left
-  behind by an uninstall no longer counts as the only evidence.
+  extension-only and GUI clients are still offered. The harness menu marks a detected client with a
+  green `— detected` (the winning signal stays internal); `setup --harnesses` with no value still
+  reports it. A config directory left behind by an uninstall no longer counts as the only evidence.
 - **The harness menu prefills from the saved selection and detection** (ADR-029). A re-run
   preselects what `setup.harnesses` recorded **and** detection still confirms — a recorded client
   that is no longer installed is pruned from the record (its reachable entries are removed first)
