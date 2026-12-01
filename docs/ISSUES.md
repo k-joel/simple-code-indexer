@@ -84,4 +84,9 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
 
 ## Open
 
-_(No open issues.)_
+### ISS-033 (2026-12-01): Transient tree-sitter grammar-cache parse error fails one Windows CI test
+
+- **Symptom**: `uv run pytest -p no:cacheprovider` on `windows-latest` fails `tests/test_ignore.py::test_sweep_removes_newly_ignored_files` with `tree_sitter_language_pack.Error: JSON parse error: expected value at line 2 column 1`; the same suite passes locally and on re-run.
+- **Where flagged**: CI run #18 (`8d58787`, 2026-12-01); passed on job re-run and in the local suite.
+- **Cause**: `src/simple_code_indexer/parse.py:201` `get_parser` hits a transient JSON parse error inside `tree_sitter_language_pack`'s compiled `_rust.get_parser` (its grammar-cache manifest read under `TREE_SITTER_LANGUAGE_PACK_CACHE_DIR`, set in `tests/conftest.py:71`) on first parser creation mid-session; not yet root-caused inside the dependency.
+- **Suggested fix**: Reproduce on `windows-latest` with repeated `uv run pytest tests/test_ignore.py`-equivalent cold runs; if the cache manifest write races, retry once on `tree_sitter_language_pack.Error` in `parse._parser` or clear the session cache dir before the run, then re-run the Windows CI job.
