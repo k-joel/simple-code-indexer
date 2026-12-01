@@ -414,7 +414,7 @@ Exercises the exact publish path without touching PyPI. Requires the `testpypi` 
    curl -s -o NUL -w "%{http_code}" https://test.pypi.org/pypi/simple-code-indexer/json
    ```
 
-3. Run the workflow by hand — Actions → **Release** → *Run workflow* on `master`. No tag exists, so only the `build` and `publish-testpypi` jobs run.
+3. Run the workflow by hand — Actions → **Release** → *Run workflow* on `master`. No tag exists, so only the `build` and `publish-testpypi` jobs run. With required reviewers on the `testpypi` environment, `publish-testpypi` waits at *Review deployments* until approved.
 
 4. Install from TestPyPI into a scratch environment. The extra index is required: TestPyPI holds the package but none of its dependencies.
 

@@ -25,4 +25,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `.gitignore`-aware indexing and watching, batched embedding with retries, optional periodic sweep.
 - OpenAI-compatible embedding endpoints; EmbeddingGemma 2 (768-dim) is the default model.
 
-[unreleased]: https://github.com/k-joel/simple-code-indexer/compare/27b5670...HEAD
+[unreleased]: https://github.com/k-joel/simple-code-indexer/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/k-joel/simple-code-indexer/releases/tag/v0.1.1

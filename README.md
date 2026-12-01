@@ -44,9 +44,9 @@ want markdown/JSON/config content searchable (data formats are excluded by desig
 
 ## Status
 
-Actively maintained, **pre-1.0** — releases are tagged and published to
-[PyPI](https://pypi.org/project/simple-code-indexer/); notable changes are tracked in
-[docs/CHANGELOG.md](docs/CHANGELOG.md). Python 3.12+; Windows, macOS,
+Actively maintained, **pre-1.0** — [v0.1.1](https://github.com/k-joel/simple-code-indexer/releases/tag/v0.1.1)
+is the first release, published on [PyPI](https://pypi.org/project/simple-code-indexer/); notable
+changes are tracked in [docs/CHANGELOG.md](docs/CHANGELOG.md). Python 3.12+; Windows, macOS,
 Linux. Lexical search works with no external services; semantic search needs an OpenAI-compatible
 embedding endpoint, which the wizard can start for you in Docker.
 
