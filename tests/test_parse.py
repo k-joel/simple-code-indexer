@@ -1,7 +1,9 @@
 from pathlib import Path
 
 import pytest
+import tree_sitter_language_pack
 
+from simple_code_indexer import parse
 from simple_code_indexer.parse import (
     chunk_source,
     detect_language,
@@ -129,6 +131,41 @@ def test_regex_fallback_for_unknown_language() -> None:
     symbols = extract_symbols(Path("x.unknown-ext"), source)
     assert [s.name for s in symbols] == ["main"]
     assert symbols[0].line == 1
+
+
+def test_a_pack_error_is_retried_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+    real_get_parser = tree_sitter_language_pack.get_parser
+
+    def flaky(name: str):
+        calls.append(name)
+        if len(calls) == 1:
+            raise tree_sitter_language_pack.Error(
+                "JSON parse error: expected value at line 2 column 1"
+            )
+        return real_get_parser(name)
+
+    monkeypatch.setattr(tree_sitter_language_pack, "get_parser", flaky)
+    monkeypatch.setattr(parse, "_parsers", {})
+
+    assert parse._parser("python") is not None
+    assert calls == ["python", "python"]
+
+
+def test_a_parser_load_failure_falls_back_to_regex_symbols(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(name: str):
+        raise tree_sitter_language_pack.Error(
+            "JSON parse error: expected value at line 2 column 1"
+        )
+
+    monkeypatch.setattr(tree_sitter_language_pack, "get_parser", broken)
+    monkeypatch.setattr(parse, "_parsers", {})
+
+    symbols = extract_symbols(Path("widgets.py"), "def keep():\n    pass\n")
+
+    assert [(s.name, s.kind) for s in symbols] == [("keep", "function")]
 
 
 @pytest.mark.parametrize(

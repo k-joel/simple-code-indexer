@@ -196,9 +196,15 @@ def _parser(lang: str) -> Any:
     """Lazy parser load: keeps server startup fast."""
     if lang not in _parsers:
         logger.debug("loading tree-sitter grammar %s", lang)
-        from tree_sitter_language_pack import get_parser
+        from tree_sitter_language_pack import Error, get_parser
 
-        _parsers[lang] = get_parser(lang)
+        try:
+            _parsers[lang] = get_parser(lang)
+        except Error:
+            # A cold cache downloads the manifest and a platform bundle, so a
+            # transient non-JSON response surfaces as a pack Error (ISS-033).
+            logger.debug("retrying tree-sitter grammar %r", lang, exc_info=True)
+            _parsers[lang] = get_parser(lang)
     return _parsers[lang]
 
 
@@ -210,7 +216,7 @@ def extract_symbols(path: Path, source: str) -> list[Symbol]:
         return _regex_symbols(source)
     try:
         parser = _parser(spec.grammar)
-    except (ImportError, LookupError, OSError, ValueError) as exc:
+    except Exception as exc:  # noqa: BLE001 - symbol extraction must never fail an index write
         logger.warning(
             "tree-sitter grammar %r unavailable for %s (%s); using regex symbols",
             spec.grammar,
