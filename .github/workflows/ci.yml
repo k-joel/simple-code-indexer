@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches: [main]
     # Docs-only edits cannot break the suite (nothing under tests/ reads
     # docs/, references/, README.md or harnesses/) and each run costs three
     # OS jobs, so skip them. Anything that can change behaviour is absent

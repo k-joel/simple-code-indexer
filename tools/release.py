@@ -30,7 +30,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 PYPROJECT = REPO_ROOT / "pyproject.toml"
 CHANGELOG = REPO_ROOT / "docs" / "CHANGELOG.md"
 DISTRIBUTION = "simple-code-indexer"
-MAIN_BRANCH = "master"
+MAIN_BRANCH = "main"
 UNRELEASED = "## [Unreleased]"
 PYPI_TIMEOUT_S = 15.0
 

@@ -37,13 +37,13 @@ Every hit is a chunk: file path, line range, snippet, score.
 
 Claude Code · Claude Desktop · Codex CLI · Gemini CLI · OpenCode · Cursor · Windsurf (Devin Local) · VS Code · Zed · Goose · Pi · Command Code · MiMoCode · Hermes Agent · OpenClaw · Kilo Code · Cline
 
-To support a client that is not on the list, drop a plugin module into the [harnesses folder](https://github.com/k-joel/simple-code-indexer/tree/master/harnesses).
+To support a client that is not on the list, drop a plugin module into the [harnesses folder](https://github.com/k-joel/simple-code-indexer/tree/main/harnesses).
 
 ## Links
 
 - Homepage: https://github.com/k-joel/simple-code-indexer
-- Documentation: https://github.com/k-joel/simple-code-indexer/tree/master/docs
-- Changelog: https://github.com/k-joel/simple-code-indexer/blob/master/docs/CHANGELOG.md
+- Documentation: https://github.com/k-joel/simple-code-indexer/tree/main/docs
+- Changelog: https://github.com/k-joel/simple-code-indexer/blob/main/docs/CHANGELOG.md
 - Issues: https://github.com/k-joel/simple-code-indexer/issues
 
 ## Licence

@@ -414,7 +414,7 @@ Exercises the exact publish path without touching PyPI. Requires the `testpypi` 
    curl -s -o NUL -w "%{http_code}" https://test.pypi.org/pypi/simple-code-indexer/json
    ```
 
-3. Run the workflow by hand — Actions → **Release** → *Run workflow* on `master`. No tag exists, so only the `build` and `publish-testpypi` jobs run. With required reviewers on the `testpypi` environment, `publish-testpypi` waits at *Review deployments* until approved.
+3. Run the workflow by hand — Actions → **Release** → *Run workflow* on `main`. No tag exists, so only the `build` and `publish-testpypi` jobs run. With required reviewers on the `testpypi` environment, `publish-testpypi` waits at *Review deployments* until approved.
 
 4. Install from TestPyPI into a scratch environment. The extra index is required: TestPyPI holds the package but none of its dependencies.
 
@@ -438,9 +438,9 @@ Exercises the exact publish path without touching PyPI. Requires the `testpypi` 
 
 ## RUN-009 (2026-11-21) (DESTRUCTIVE): Publish a release to PyPI
 
-Publishes the release to PyPI; it does not cover yanking a bad release (see Troubleshooting). Rollback: none; state change is irreversible — a published version can never be re-uploaded. Requires the `pypi` environment with required reviewers, a green CI run on `master`, and a pending Trusted Publisher on PyPI.
+Publishes the release to PyPI; it does not cover yanking a bad release (see Troubleshooting). Rollback: none; state change is irreversible — a published version can never be re-uploaded. Requires the `pypi` environment with required reviewers, a green CI run on `main`, and a pending Trusted Publisher on PyPI.
 
-1. Confirm CI is green on `master`, then cut the release. This bumps `pyproject.toml` + `uv.lock`, moves the CHANGELOG section, commits, tags `v<version>`, and pushes:
+1. Confirm CI is green on `main`, then cut the release. This bumps `pyproject.toml` + `uv.lock`, moves the CHANGELOG section, commits, tags `v<version>`, and pushes:
 
    ```
    uv run python tools/release.py --bump patch

@@ -53,7 +53,7 @@ simple-code-indexer = "simple_code_indexer.cli:main"
 Homepage = "https://github.com/k-joel/simple-code-indexer"
 Repository = "https://github.com/k-joel/simple-code-indexer"
 Issues = "https://github.com/k-joel/simple-code-indexer/issues"
-Changelog = "https://github.com/k-joel/simple-code-indexer/blob/master/docs/CHANGELOG.md"
+Changelog = "https://github.com/k-joel/simple-code-indexer/blob/main/docs/CHANGELOG.md"
 
 [dependency-groups]
 dev = [

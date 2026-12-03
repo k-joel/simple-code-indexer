@@ -274,7 +274,7 @@ harness has restarted.
 
 ```powershell
 git rev-parse HEAD
-git ls-remote origin refs/heads/master
+git ls-remote origin refs/heads/main
 ```
 
 If the checkout has uncommitted changes, say so in the report ("tested the working tree at
