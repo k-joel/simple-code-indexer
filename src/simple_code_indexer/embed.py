@@ -135,7 +135,12 @@ def _post_embeddings(
 ) -> list[list[float]]:
     """POST {base}/v1/embeddings with retries; validates count and dim."""
     global LAST_OK
-    url = ipv4_loopback(settings.embed_base_url.rstrip("/") + "/v1/embeddings")
+    try:
+        url = ipv4_loopback(settings.embed_base_url.rstrip("/") + "/v1/embeddings")
+    except ValueError as exc:  # e.g. an unreadable port in a hand-built URL
+        raise EmbedError(
+            f"invalid embedding URL {settings.embed_base_url!r}: {exc}"
+        ) from exc
     payload = {"model": settings.embed_model, "input": texts}
     headers = (
         {"Authorization": f"Bearer {settings.embed_api_key}"}
@@ -152,6 +157,9 @@ def _post_embeddings(
             # connect=1.0: fail fast when the endpoint is down; the full
             # timeout still covers real batch embedding latency.
             with _INFLIGHT:
+                # T4: stop may have been set while queued on the semaphore.
+                if stop_event is not None and stop_event.is_set():
+                    raise EmbedError(_CANCELLED)
                 response = httpx.post(
                     url,
                     json=payload,
@@ -183,6 +191,8 @@ def _post_embeddings(
             TypeError,
             ValueError,
         ) as exc:
+            if stop_event is not None and stop_event.is_set():
+                raise EmbedError(_CANCELLED) from None
             error = exc
             logger.debug("embed attempt %d/%d failed: %s", attempt + 1, _ATTEMPTS, exc)
             if attempt + 1 < _ATTEMPTS:

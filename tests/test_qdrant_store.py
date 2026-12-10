@@ -1,47 +1,29 @@
 import time
-import urllib.error
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
+from conftest import make_settings
 from simple_code_indexer import qdrant_store
-from simple_code_indexer.config import IGNORE_DIRS, Settings
+from simple_code_indexer.config import Settings
 from simple_code_indexer.errors import QdrantUnavailable
 from simple_code_indexer.models import Chunk
-from simple_code_indexer.registry import get_registry
 
 QDRANT_URL = "http://localhost:6333"
 
 
 def _settings() -> Settings:
-    registry = get_registry()
-    return Settings(
-        workspace_root=Path("/workspace"),
-        index_db_path=Path("/workspace/.simple-ci/index.db"),
-        qdrant_url=QDRANT_URL,
-        qdrant_collection="code_index_2560",
+    return make_settings(
+        Path("/workspace"),
         embed_base_url="http://localhost:8080",
         embed_model="Qwen3-Embedding-4B-Q6_K",
         embed_dim=2560,
-        embed_timeout_s=15.0,
-        sweep_seconds=45.0,
-        debounce_ms=400,
-        allowed_exts=registry.extension_allowlist(),
-        allowed_filenames=registry.filename_allowlist(),
-        ignore_dirs=IGNORE_DIRS,
+        qdrant_collection="code_index_2560",
     )
-
-
-def _qdrant_reachable() -> bool:
-    try:
-        urllib.request.urlopen(f"{QDRANT_URL}/collections", timeout=1)
-    except (urllib.error.URLError, TimeoutError, OSError):
-        return False
-    return True
 
 
 def test_point_id_is_stable_and_index_sensitive() -> None:
@@ -51,13 +33,16 @@ def test_point_id_is_stable_and_index_sensitive() -> None:
     d = qdrant_store.point_id("src/bar.cpp", 0)
     assert a == b
     assert len({a, c, d}) == 3
-    assert a.int == a.int  # uuid5, fixed namespace
+    assert a.version == 5  # uuid5, fixed namespace
+    assert a != c and a != d
 
 
-def _collection_info(size: int) -> SimpleNamespace:
+def _collection_info(size: int, distance: str = "Cosine") -> SimpleNamespace:
     return SimpleNamespace(
         config=SimpleNamespace(
-            params=SimpleNamespace(vectors=SimpleNamespace(size=size))
+            params=SimpleNamespace(
+                vectors=SimpleNamespace(size=size, distance=distance)
+            )
         )
     )
 
@@ -69,6 +54,7 @@ class _FakeClient:
         self.created: list[str] = []
         self.attempts = 0
         self.vector_size = 2560
+        self.payload_indexes: list[str] = []
 
     def collection_exists(self, name: str) -> bool:
         return False
@@ -77,6 +63,16 @@ class _FakeClient:
         self.attempts += 1
         self.created.append(name)
         time.sleep(0.05)  # open the check-then-create window for the race test
+
+    def create_payload_index(
+        self,
+        name: str,
+        *,
+        field_name: str = "",
+        field_schema: object = None,
+        wait: bool = True,
+    ) -> None:
+        self.payload_indexes.append(field_name)
 
     def get_collection(self, name: str) -> SimpleNamespace:
         return _collection_info(self.vector_size)
@@ -105,6 +101,32 @@ def test_ensure_collection_is_keyed_by_url_and_collection(monkeypatch) -> None:
     qdrant_store.ensure_collection(first)  # cached: no third create
 
     assert client.created == [first.qdrant_collection, second.qdrant_collection]
+
+
+def test_ensure_collection_indexes_the_path_payload(monkeypatch) -> None:
+    """ISS-005: per-file vector cleanup filters on `path`, so it must be indexed."""
+    client = _FakeClient()
+    monkeypatch.setattr(qdrant_store, "_client", lambda settings: client)
+    monkeypatch.setattr(qdrant_store, "_ensured_collections", set())
+
+    qdrant_store.ensure_collection(_settings())
+    qdrant_store.ensure_collection(_settings())  # cached: indexed once
+
+    assert client.payload_indexes == ["path"]
+
+
+def test_a_payload_index_failure_does_not_block_the_collection(monkeypatch) -> None:
+    class _NoIndexClient(_FakeClient):
+        def create_payload_index(self, name: str, **kwargs: object) -> None:
+            raise RuntimeError("server too old for payload indexes")
+
+    client = _NoIndexClient()
+    monkeypatch.setattr(qdrant_store, "_client", lambda settings: client)
+    monkeypatch.setattr(qdrant_store, "_ensured_collections", set())
+
+    qdrant_store.ensure_collection(_settings())  # fail-soft, indexing continues
+
+    assert qdrant_store.LAST_OK is True
 
 
 class _RaceClient(_FakeClient):
@@ -247,10 +269,41 @@ def test_unreachable_qdrant_raises_and_marks_not_ok() -> None:
 class _UpsertClient(_ExistingClient):
     def __init__(self) -> None:
         super().__init__()
-        self.points: list[object] = []
+        self.points: list[Any] = []
+        self.deleted_collections: list[str] = []
 
     def upsert(self, collection: str, points: list, wait: bool) -> None:
+        # Real Qdrant upsert replaces by point ID; mirror that here.
+        new_ids = {str(p.id) for p in points}
+        self.points = [p for p in self.points if str(p.id) not in new_ids]
         self.points.extend(points)
+
+    def scroll(
+        self, collection, scroll_filter: Any = None, limit=256, offset=None, **kw
+    ):
+        path = scroll_filter.must[0].match.value
+        records = [
+            SimpleNamespace(id=p.id, payload=p.payload)
+            for p in self.points
+            if (p.payload or {}).get("path") == path
+        ]
+        return records, None
+
+    def delete(
+        self, collection, points_selector: Any = None, wait: bool = True
+    ) -> None:
+        if isinstance(points_selector, list):
+            stale = {str(p) for p in points_selector}
+            self.points = [p for p in self.points if str(p.id) not in stale]
+        else:
+            path = points_selector.must[0].match.value
+            self.points = [
+                p for p in self.points if (p.payload or {}).get("path") != path
+            ]
+
+    def delete_collection(self, name: str) -> bool:
+        self.deleted_collections.append(name)
+        return True
 
 
 def test_upsert_chunks_returns_the_point_ids(monkeypatch) -> None:
@@ -268,13 +321,128 @@ def test_upsert_chunks_returns_the_point_ids(monkeypatch) -> None:
     assert qdrant_store.LAST_OK is True
 
 
-@pytest.mark.skipif(not _qdrant_reachable(), reason="qdrant down")
-def test_roundtrip_upsert_search_delete() -> None:
+def test_upsert_shrink_deletes_stale_points(monkeypatch) -> None:
+    """F-09: shrinking a file 5->2 chunks must delete points 2..4."""
+    client = _UpsertClient()
+    monkeypatch.setattr(qdrant_store, "_client", lambda settings: client)
+    monkeypatch.setattr(qdrant_store, "_ensured_collections", set())
     settings = _settings()
+    path = "src/shrink.cpp"
+    vec = [0.0] * 2560
+
+    qdrant_store.upsert_chunks(
+        settings,
+        path,
+        [
+            (Chunk(chunk_index=i, start_line=i + 1, end_line=i + 1, content="x"), vec)
+            for i in range(5)
+        ],
+    )
+    assert len(client.points) == 5
+
+    qdrant_store.upsert_chunks(
+        settings,
+        path,
+        [
+            (Chunk(chunk_index=i, start_line=i + 1, end_line=i + 1, content="x"), vec)
+            for i in range(2)
+        ],
+    )
+    remaining = sorted(p.id for p in client.points)
+    assert remaining == sorted(str(qdrant_store.point_id(path, i)) for i in range(2))
+
+
+def test_reset_deletes_collection_and_forgets_it(monkeypatch) -> None:
+    client = _UpsertClient()
+    monkeypatch.setattr(qdrant_store, "_client", lambda settings: client)
+    monkeypatch.setattr(qdrant_store, "_ensured_collections", set())
+    settings = _settings()
+
+    qdrant_store.ensure_collection(settings)
+    qdrant_store.reset(settings)
+
+    assert client.deleted_collections == [settings.qdrant_collection]
+    assert qdrant_store._ensured_collections == set()
+
+
+def test_wrong_distance_collection_is_rejected(monkeypatch) -> None:
+    class EuclideanClient(_ExistingClient):
+        def get_collection(self, name):
+            return _collection_info(2560, distance="Euclidean")
+
+    monkeypatch.setattr(qdrant_store, "_client", lambda settings: EuclideanClient())
+    monkeypatch.setattr(qdrant_store, "_ensured_collections", set())
+
+    with pytest.raises(QdrantUnavailable, match="COSINE"):
+        qdrant_store.ensure_collection(_settings())
+
+
+def test_ensured_cache_key_includes_dim(monkeypatch) -> None:
+    """F-09: a dim change must revalidate, not hit the old cache entry."""
+    client = _ExistingClient(vector_size=2560)
+    monkeypatch.setattr(qdrant_store, "_client", lambda settings: client)
+    monkeypatch.setattr(qdrant_store, "_ensured_collections", set())
+
+    qdrant_store.ensure_collection(_settings())
+    with pytest.raises(QdrantUnavailable, match="2560"):
+        qdrant_store.ensure_collection(replace(_settings(), embed_dim=8))
+
+
+def test_client_is_cached_per_url(monkeypatch) -> None:
+    import qdrant_client
+
+    constructed: list[str] = []
+
+    class CountingClient:
+        def __init__(self, url: str | None = None, check_compatibility=None) -> None:
+            constructed.append(str(url))
+
+    monkeypatch.setattr(qdrant_client, "QdrantClient", CountingClient)
+    monkeypatch.setattr(qdrant_store, "_clients", {})
+    settings = _settings()
+
+    first = qdrant_store._client(settings)
+    assert qdrant_store._client(settings) is first
+    qdrant_store._client(replace(settings, qdrant_url="http://localhost:9999"))
+    assert constructed == [settings.qdrant_url, "http://localhost:9999"]
+
+
+def test_search_overfetches_past_malformed_points(monkeypatch) -> None:
+    """F-25: limit=5 must still return 5 valid hits past malformed points."""
+
+    class OverfetchClient(_ExistingClient):
+        def query_points(self, name, *, query, limit, with_payload):
+            bad = [SimpleNamespace(payload={}, score=0.1 + i / 100) for i in range(5)]
+            if limit <= 5:
+                return SimpleNamespace(points=bad)
+            good = [
+                SimpleNamespace(
+                    payload={"path": f"src/g{i}.cpp", "chunk_index": 0}, score=0.9
+                )
+                for i in range(5)
+            ]
+            return SimpleNamespace(points=bad + good)
+
+    monkeypatch.setattr(qdrant_store, "_client", lambda settings: OverfetchClient())
+    monkeypatch.setattr(qdrant_store, "_ensured_collections", set())
+
+    hits = qdrant_store.search_readonly(_settings(), [0.0] * 2560, 5)
+    assert len(hits) == 5
+
+
+def test_vector_index_age_uses_last_success_timestamp(monkeypatch) -> None:
+    monkeypatch.setattr(qdrant_store, "LAST_OK_AT", time.monotonic() - 5.0)
+    age = qdrant_store.vector_index_age_s(_settings())
+    assert age is not None and 4.0 < age < 6.0
+
+
+def test_roundtrip_upsert_search_delete(live_qdrant_settings) -> None:
+    """Live (F-22): real client round-trip at the configured dim."""
+    settings = live_qdrant_settings
     qdrant_store.ensure_collection(settings)
     path = "tests/_qdrant_roundtrip.cpp"
     # Fixed pseudo-random vector with a real query nearby.
-    vector = [0.01 * ((i % 7) - 3) for i in range(2560)]
+    vector = [0.01 * ((i % 7) - 3) for i in range(settings.embed_dim)]
     chunk = Chunk(chunk_index=0, start_line=1, end_line=3, content="int roundtrip() {}")
     try:
         ids = qdrant_store.upsert_chunks(settings, path, [(chunk, vector)])

@@ -29,6 +29,7 @@ _DAEMON_WAIT_S = 30.0
 _CONTAINER_WAIT_S = 30.0
 _PROBE_TIMEOUT_S = 3.0
 _POLL_S = 0.5
+_POLL_MAX_S = 2.0
 
 # Test seams: unit tests never shell out or touch the network.
 _run = subprocess.run
@@ -261,13 +262,15 @@ def _wait_ready(kind: str, settings: Settings, timeout_s: float) -> bool:
     logger.info("waiting up to %.0fs for the managed %s service", timeout_s, kind)
     started = _clock()
     deadline = started + timeout_s
+    delay = _POLL_S
     while _clock() < deadline:
         if _probe(kind, settings):
             logger.debug(
                 "managed %s service ready after %.0fs", kind, _clock() - started
             )
             return True
-        _sleep(_POLL_S)
+        _sleep(delay)
+        delay = min(delay * 2, _POLL_MAX_S)
     logger.debug("managed %s service did not answer within %.0fs", kind, timeout_s)
     return False
 
@@ -279,8 +282,13 @@ def _probe(kind: str, settings: Settings) -> bool:
             base + "/collections", _PROBE_TIMEOUT_S
         )
     headers = _embed_headers(settings)
+    base = ipv4_loopback(settings.embed_base_url.rstrip("/"))
+    # T-4: prefer the free models listing over a paid embedding POST; fall
+    # back to one ping embedding only when /v1/models does not answer 2xx.
+    if _http_get(base + "/v1/models", _PROBE_TIMEOUT_S, headers):
+        return True
     return _http_post(
-        ipv4_loopback(settings.embed_base_url.rstrip("/") + "/v1/embeddings"),
+        base + "/v1/embeddings",
         {"model": settings.embed_model, "input": ["ping"]},
         headers,
         _PROBE_TIMEOUT_S,
@@ -293,13 +301,17 @@ def _embed_headers(settings: Settings) -> dict[str, str]:
     return {}
 
 
-def _http_get(url: str, timeout: float) -> bool:
+def _http_get(url: str, timeout: float, headers: dict[str, str] | None = None) -> bool:
     try:
-        response = httpx.get(url, timeout=httpx.Timeout(timeout, connect=1.0))
+        response = httpx.get(
+            url, headers=headers, timeout=httpx.Timeout(timeout, connect=1.0)
+        )
     except httpx.HTTPError as exc:
         logger.debug("probe GET %s failed: %s", url, exc)
         return False
-    return response.status_code < 500
+    # T-4: only 2xx is "ready" — a 401/404 endpoint is answering but not
+    # healthy, and must not be reported started/running.
+    return 200 <= response.status_code < 300
 
 
 def _http_post(
@@ -315,4 +327,4 @@ def _http_post(
     except httpx.HTTPError as exc:
         logger.debug("probe POST %s failed: %s", url, exc)
         return False
-    return response.status_code < 500
+    return 200 <= response.status_code < 300

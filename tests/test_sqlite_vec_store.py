@@ -1,14 +1,18 @@
 import math
+import sqlite3
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
+from typing import cast
 
+import numpy as np
 import pytest
 
+from conftest import make_settings
 from simple_code_indexer import db, sqlite_vec_store
-from simple_code_indexer.config import IGNORE_DIRS, Settings
+from simple_code_indexer.config import Settings
 from simple_code_indexer.errors import VectorStoreUnavailable
 from simple_code_indexer.models import Chunk, FileRecord, VectorHit
-from simple_code_indexer.registry import get_registry
 
 DIM = 8
 PATH = "src/a.cpp"
@@ -26,22 +30,7 @@ def _fresh_store():
 
 
 def _settings(tmp_path: Path, *, dim: int = DIM) -> Settings:
-    registry = get_registry()
-    return Settings(
-        workspace_root=tmp_path,
-        index_db_path=tmp_path / ".simple-ci" / "index.db",
-        qdrant_url="http://localhost:6333",
-        qdrant_collection="code_index_test",
-        embed_base_url="http://localhost:1",
-        embed_model="test-model",
-        embed_dim=dim,
-        embed_timeout_s=15.0,
-        sweep_seconds=45.0,
-        debounce_ms=400,
-        allowed_exts=registry.extension_allowlist(),
-        allowed_filenames=registry.filename_allowlist(),
-        ignore_dirs=IGNORE_DIRS,
-    )
+    return make_settings(tmp_path, embed_dim=dim)
 
 
 def _chunk(index: int) -> Chunk:
@@ -97,6 +86,128 @@ def _cosine(left: list[float], right: list[float]) -> float:
     left_norm = math.sqrt(sum(a * a for a in left))
     right_norm = math.sqrt(sum(b * b for b in right))
     return dot / (left_norm * right_norm or 1.0)
+
+
+def test_search_overfetches_past_orphan_vec_rows(tmp_path: Path) -> None:
+    """F-25 (sqlite): an orphan vec row must not shrink the result set."""
+    settings = _settings(tmp_path)
+    sqlite_vec_store.upsert_chunks(
+        settings, PATH, [(_chunk(i), _unit(i)) for i in range(6)]
+    )
+    # Orphan chunk 0's vec row (top hit for the axis-0 query) by dropping
+    # only its label mapping, mimicking a crash between the two writes.
+    with db.connect(settings.index_db_path) as conn, conn:
+        db.delete_vector_labels(conn, PATH, [0])
+
+    hits = sqlite_vec_store.search(settings, _unit(0), 2)
+    assert len(hits) == 2
+    assert all(hit.chunk_index != 0 for hit in hits)
+
+
+class _Result:
+    def __init__(self, rows: Sequence[object]) -> None:
+        self._rows = list(rows)
+
+    def fetchall(self) -> list[object]:
+        return self._rows
+
+    def fetchone(self) -> object:
+        return self._rows[0]
+
+
+class _RecordingConn:
+    """Canned pages plus the SQL it was asked to run, for the widening rules."""
+
+    def __init__(self, pages: list[list[dict[str, object]]], total: int) -> None:
+        self.pages = pages
+        self.total = total
+        self.statements: list[str] = []
+
+    def execute(self, sql: str, params: tuple[object, ...] = ()) -> _Result:
+        self.statements.append(sql)
+        if "COUNT(*)" in sql:
+            return _Result([[self.total]])  # type: ignore[list-item]
+        return _Result(self.pages.pop(0))
+
+
+def _hit_rows(count: int) -> list[dict[str, object]]:
+    return [{"path": PATH, "chunk_index": i, "score": 1.0} for i in range(count)]
+
+
+def test_a_full_page_never_counts_the_vector_table() -> None:
+    """ISS-004: the COUNT is only paid when a page under-delivers."""
+    conn = _RecordingConn([_hit_rows(3)], total=3)
+
+    hits = sqlite_vec_store._knn(
+        cast(sqlite3.Connection, conn), np.array([_unit(0)]), 3
+    )
+
+    assert len(hits) == 3
+    assert not any("COUNT(*)" in sql for sql in conn.statements)
+
+
+def test_a_short_page_counts_once_and_stops_when_exhausted() -> None:
+    conn = _RecordingConn([_hit_rows(1)], total=3)
+
+    hits = sqlite_vec_store._knn(
+        cast(sqlite3.Connection, conn), np.array([_unit(0)]), 3
+    )
+
+    assert len(hits) == 1
+    assert sum("COUNT(*)" in sql for sql in conn.statements) == 1
+
+
+def test_a_filtered_page_widens_with_one_count() -> None:
+    """A short page may be orphan-filtered, not exhausted: widen, counting once."""
+    conn = _RecordingConn([_hit_rows(1), _hit_rows(3)], total=6)
+
+    hits = sqlite_vec_store._knn(
+        cast(sqlite3.Connection, conn), np.array([_unit(0)]), 3
+    )
+
+    assert len(hits) == 3
+    assert sum("COUNT(*)" in sql for sql in conn.statements) == 1
+    assert len(conn.pages) == 0  # the second page was fetched
+
+
+def test_existing_rowids_batches_past_the_sqlite_parameter_limit(
+    tmp_path: Path,
+) -> None:
+    """ISS-002: one IN(...) per file exceeded SQLite's bound-parameter cap."""
+    settings = _settings(tmp_path)
+    sqlite_vec_store.upsert_chunks(
+        settings, PATH, [(_chunk(i), _unit(i)) for i in range(3)]
+    )
+
+    with sqlite_vec_store._connect(settings) as conn:
+        labels = [label for label, _ in db.vector_label_rows(conn, PATH)]
+        # 32k labels is past SQLITE_MAX_VARIABLE_NUMBER (32766) if unbatched.
+        found = sqlite_vec_store._existing_rowids(
+            conn, labels + list(range(1000, 33000))
+        )
+
+    assert found == set(labels)
+
+
+def test_upsert_splits_its_existence_check_across_batches(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """ISS-002: the update/insert split must stay correct across batches."""
+    monkeypatch.setattr(sqlite_vec_store, "_ROWID_BATCH", 2)
+    settings = _settings(tmp_path)
+
+    sqlite_vec_store.upsert_chunks(
+        settings, PATH, [(_chunk(i), _unit(i)) for i in range(5)]
+    )
+    # Re-upserting updates the same labels instead of duplicating vec rows.
+    labels = sqlite_vec_store.upsert_chunks(
+        settings, PATH, [(_chunk(i), _unit(i)) for i in range(5)]
+    )
+
+    assert len(set(labels)) == 5
+    assert _vec_count(settings) == 5
+    hits = sqlite_vec_store.search(settings, _unit(0), 5)
+    assert len(hits) == 5
 
 
 def test_upsert_search_delete_roundtrip(tmp_path: Path) -> None:

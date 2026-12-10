@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from simple_code_indexer import db
 from simple_code_indexer.models import Chunk, FileRecord, Symbol
 
@@ -221,9 +223,12 @@ def _bind(
     collection: str,
     url: str = "http://localhost:6333",
     *,
+    fingerprint: str = "",
     backend: str = "qdrant",
 ) -> bool:
-    return db.ensure_index_identity(conn, backend=backend, identity=(url, collection))
+    return db.ensure_index_identity(
+        conn, backend=backend, identity=(url, collection, fingerprint)
+    )
 
 
 def _bind_faiss(conn) -> bool:
@@ -288,6 +293,33 @@ def test_index_identity_wipes_rows_when_the_qdrant_endpoint_changes(
         assert _bind(conn, COLLECTION_A, other) is True
         assert db.stats(conn) == {"files": 0, "symbols": 0, "chunks": 0}
         assert _bind(conn, COLLECTION_A, other) is False
+
+
+def test_index_identity_wipes_rows_when_the_vector_profile_changes(
+    tmp_path: Path,
+) -> None:
+    """ISS-001: a pinned collection must still invalidate on a model change."""
+    with db.connect(db_path=tmp_path / "index.db") as conn:
+        db.ensure_schema(conn)
+        assert _bind(conn, COLLECTION_A, fingerprint="aaaa1111") is False
+        _seed_rows(conn)
+        assert _bind(conn, COLLECTION_A, fingerprint="aaaa1111") is False
+
+        # Same URL and collection (a pinned name), new embedding profile.
+        assert _bind(conn, COLLECTION_A, fingerprint="bbbb2222") is True
+        assert db.stats(conn) == {"files": 0, "symbols": 0, "chunks": 0}
+        assert _bind(conn, COLLECTION_A, fingerprint="bbbb2222") is False
+
+
+def test_identity_rejects_a_backend_with_the_wrong_component_count(
+    tmp_path: Path,
+) -> None:
+    with db.connect(db_path=tmp_path / "index.db") as conn:
+        db.ensure_schema(conn)
+        with pytest.raises(ValueError, match="identity needs 3 component"):
+            db.ensure_index_identity(
+                conn, backend="qdrant", identity=("http://localhost:6333", "c")
+            )
 
 
 def test_index_identity_defaults_to_faiss_on_a_fresh_db(tmp_path: Path) -> None:

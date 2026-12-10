@@ -10,11 +10,40 @@ exposes the whole contract, which is what keeps the registry honest.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Protocol
 
 from simple_code_indexer.config import VECTOR_STORES, Settings
 from simple_code_indexer.errors import ConfigError
 from simple_code_indexer.models import Chunk, VectorHit
+
+
+class VectorStore(Protocol):
+    """The backend seam (T-2b): module-level functions, settings first.
+
+    `_store()` returns this Protocol instead of `Any`, so pyright checks
+    every dispatch; the contract test additionally compares parameter
+    names, which a wrong-signature backend would otherwise slip past.
+    """
+
+    def describe(self, settings: Settings) -> str: ...
+    def identity(self, settings: Settings) -> tuple[str, ...]: ...
+    def ensure_ready(self, settings: Settings) -> None: ...
+    def reset(self, settings: Settings) -> None: ...
+    def upsert_chunks(
+        self, settings: Settings, path: str, items: list[tuple[Chunk, list[float]]]
+    ) -> list[str]: ...
+    def delete_by_path(self, settings: Settings, path: str) -> None: ...
+    def search(
+        self, settings: Settings, vector: list[float], limit: int
+    ) -> list[VectorHit]: ...
+    def search_readonly(
+        self, settings: Settings, vector: list[float], limit: int
+    ) -> list[VectorHit]: ...
+    def reconcile(self, settings: Settings) -> int: ...
+    def flush(self, settings: Settings) -> None: ...
+    def last_ok(self, settings: Settings) -> bool: ...
+    def vector_index_age_s(self, settings: Settings) -> float | None: ...
+
 
 # Functions every backend module must expose with the shared signature
 # (settings first). Read by the contract test, not at runtime.
@@ -34,25 +63,25 @@ STORE_CONTRACT = (
 )
 
 
-def _sqlite_vec_store() -> Any:
+def _sqlite_vec_store() -> VectorStore:
     from simple_code_indexer import sqlite_vec_store
 
     return sqlite_vec_store
 
 
-def _faiss_store() -> Any:
+def _faiss_store() -> VectorStore:
     from simple_code_indexer import faiss_store
 
     return faiss_store
 
 
-def _qdrant_store() -> Any:
+def _qdrant_store() -> VectorStore:
     from simple_code_indexer import qdrant_store
 
     return qdrant_store
 
 
-_STORES: dict[str, Callable[[], Any]] = {
+_STORES: dict[str, Callable[[], VectorStore]] = {
     "sqlite-vec": _sqlite_vec_store,
     "faiss": _faiss_store,
     "qdrant": _qdrant_store,
@@ -69,7 +98,7 @@ def backend(settings: Settings) -> str:
     return value
 
 
-def _store(settings: Settings) -> Any:
+def _store(settings: Settings) -> VectorStore:
     return _STORES[backend(settings)]()
 
 
@@ -78,7 +107,7 @@ def describe(settings: Settings) -> str:
     return _store(settings).describe(settings)
 
 
-def identity(settings: Settings) -> tuple[str, str]:
+def identity(settings: Settings) -> tuple[str, ...]:
     """The binding stored in `meta`, shaped by the active backend."""
     return _store(settings).identity(settings)
 

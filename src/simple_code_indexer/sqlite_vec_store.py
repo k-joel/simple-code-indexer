@@ -51,6 +51,11 @@ WHERE v.embedding MATCH vec_f32(?) AND k = ?
 ORDER BY v.distance
 """
 
+#: One `rowid IN (?, …)` statement may carry at most SQLITE_MAX_VARIABLE_NUMBER
+#: parameters (32766 on SQLite >= 3.32, 999 before), and a 10 MB source file can
+#: produce more chunks than that (ISS-002).
+_ROWID_BATCH = 500
+
 # Table discovery and DDL are read-modify-write; one lock keeps two threads from
 # both deciding to rebuild it. Vector writes need no lock: SQLite serialises
 # writers and there is no in-process index state (unlike FAISS).
@@ -226,20 +231,57 @@ def _score(value: float) -> float:
     return max(-1.0, min(1.0, float(value)))
 
 
+def _existing_rowids(conn: sqlite3.Connection, labels: list[int]) -> set[int]:
+    """Which labels already have a vec row, queried in bounded batches.
+
+    ISS-002: one statement per file would exceed SQLite's bound-parameter limit
+    on a file with more chunks than `_ROWID_BATCH`, and `OperationalError` there
+    is a permanent per-file failure (the chunks never reach `status='ok'`).
+    """
+    found: set[int] = set()
+    for start in range(0, len(labels), _ROWID_BATCH):
+        batch = [int(label) for label in labels[start : start + _ROWID_BATCH]]
+        placeholders = ",".join("?" for _ in batch)
+        found.update(
+            int(row[0])
+            for row in conn.execute(
+                f"SELECT rowid FROM {TABLE} WHERE rowid IN ({placeholders})", batch
+            )
+        )
+    return found
+
+
 def _knn(
     conn: sqlite3.Connection, query: np.ndarray, limit: int, *, path: str = "-"
 ) -> list[VectorHit]:
     started = time.perf_counter()
+    if limit <= 0:
+        return []
+    # F-25: orphan vec rows consume KNN slots before the JOIN filters them;
+    # widen k until `limit` mapped hits or the table is exhausted.
+    hits: list[VectorHit] = []
     k = max(1, int(limit))
-    rows = conn.execute(_KNN_SQL, (_serialize(query[0]), k)).fetchall()
-    hits = [
-        VectorHit(
-            path=str(row["path"]),
-            chunk_index=int(row["chunk_index"]),
-            score=_score(row["score"]),
-        )
-        for row in rows
-    ]
+    total: int | None = None
+    while True:
+        rows = conn.execute(_KNN_SQL, (_serialize(query[0]), k)).fetchall()
+        hits = [
+            VectorHit(
+                path=str(row["path"]),
+                chunk_index=int(row["chunk_index"]),
+                score=_score(row["score"]),
+            )
+            for row in rows
+        ]
+        if len(hits) >= limit:
+            break
+        # A short page is ambiguous — the table may be exhausted, or the JOIN
+        # dropped orphan rows — so only this under-delivering path pays for the
+        # table size (ISS-004); the common full page never runs the COUNT.
+        if total is None:
+            total = int(conn.execute(f"SELECT COUNT(*) FROM {TABLE}").fetchone()[0])
+        if k >= total:
+            break
+        k = min(k * 2, total)
     logger.debug(
         "sqlite-vec knn (%s): k=%d hits=%d in %d ms",
         path,
@@ -247,7 +289,7 @@ def _knn(
         len(hits),
         int((time.perf_counter() - started) * 1000),
     )
-    return hits
+    return hits[:limit]
 
 
 def describe(settings: Settings) -> str:
@@ -345,20 +387,31 @@ def upsert_chunks(
             rows = db.vector_label_rows(conn, path)
             keep = set(chunk_indexes)
             stale = [(label, ci) for label, ci in rows if ci not in keep]
-            for label, _ in stale:
-                conn.execute(f"DELETE FROM {TABLE} WHERE rowid = ?", (int(label),))
+            conn.executemany(
+                f"DELETE FROM {TABLE} WHERE rowid = ?",
+                [(int(label),) for label, _ in stale],
+            )
             db.delete_vector_labels(conn, path, [ci for _, ci in stale])
-            for label, blob in zip(labels, blobs, strict=True):
-                # 0.1.9 has no INSERT OR REPLACE on vec0; update, insert if new.
-                cursor = conn.execute(
-                    f"UPDATE {TABLE} SET embedding = ? WHERE rowid = ?",
-                    (blob, int(label)),
-                )
-                if cursor.rowcount == 0:
-                    conn.execute(
-                        f"INSERT INTO {TABLE}(rowid, embedding) VALUES (?, ?)",
-                        (int(label), blob),
-                    )
+            # 0.1.9 has no INSERT OR REPLACE on vec0; partition by which
+            # labels already have a vec row (label rows alone include the
+            # just-allocated ones), then batch update/insert (F-16).
+            existing_labels = _existing_rowids(conn, labels)
+            updates = [
+                (blob, int(label))
+                for label, blob in zip(labels, blobs, strict=True)
+                if int(label) in existing_labels
+            ]
+            inserts = [
+                (int(label), blob)
+                for label, blob in zip(labels, blobs, strict=True)
+                if int(label) not in existing_labels
+            ]
+            conn.executemany(
+                f"UPDATE {TABLE} SET embedding = ? WHERE rowid = ?", updates
+            )
+            conn.executemany(
+                f"INSERT INTO {TABLE}(rowid, embedding) VALUES (?, ?)", inserts
+            )
     except VectorStoreUnavailable:
         LAST_OK = False
         raise
@@ -386,8 +439,10 @@ def delete_by_path(settings: Settings, path: str) -> None:
             _ensure_schema(conn, settings)
             _ensure_table(conn, settings)
             rows = db.vector_label_rows(conn, path)
-            for label, _ in rows:
-                conn.execute(f"DELETE FROM {TABLE} WHERE rowid = ?", (int(label),))
+            conn.executemany(
+                f"DELETE FROM {TABLE} WHERE rowid = ?",
+                [(int(label),) for label, _ in rows],
+            )
             db.delete_vector_labels(conn, path, [ci for _, ci in rows])
     except VectorStoreUnavailable:
         LAST_OK = False

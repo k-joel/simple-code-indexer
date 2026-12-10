@@ -5,11 +5,12 @@ from __future__ import annotations
 import logging
 import re
 import sqlite3
+import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from simple_code_indexer.models import Chunk, FileRecord, SearchHit, Symbol
 
@@ -112,16 +113,27 @@ def connect(db_path: Path, *, readonly: bool = False) -> Iterator[sqlite3.Connec
     started = time.perf_counter()
     logger.debug("db open %s (%s)", db_path, "ro" if readonly else "rw")
     if readonly:
-        uri = db_path.resolve().as_uri() + "?mode=ro"
+        resolved = db_path.resolve()
+        text = str(resolved)
+        # resolve() can keep an extended-length prefix when its stripped
+        # re-resolution races a concurrent create (ntpath.realpath); as_uri()
+        # would turn that into an invalid-authority URI. Strip it back.
+        if text.startswith("\\\\?\\UNC\\"):
+            resolved = Path("\\\\" + text[8:])
+        elif text.startswith("\\\\?\\"):
+            resolved = Path(text[4:])
+        uri = resolved.as_uri() + "?mode=ro"
         conn = sqlite3.connect(uri, uri=True)
     else:
         db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(db_path)
-        conn.execute("PRAGMA journal_mode=WAL")
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=5000")
-    conn.execute("PRAGMA foreign_keys=ON")
     try:
+        # Pragmas inside the try (F-30): a pragma failure must close, not leak.
+        if not readonly:
+            conn.execute("PRAGMA journal_mode=WAL")
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA foreign_keys=ON")
         yield conn
     finally:
         conn.close()
@@ -141,6 +153,33 @@ def try_connect_readonly(
         return
     with connect(db_path, readonly=True) as conn:
         yield conn
+
+
+# DB files whose schema this process has already ensured (F-16): running the
+# full DDL script per file dominated first-index time. Keyed by file identity
+# (dev, inode), so a deleted-and-recreated index.db under the same path is
+# re-ensured instead of failing with "no such table" (ISS-005).
+_schema_ready: set[tuple[str, int, int]] = set()
+_schema_lock = threading.Lock()
+
+
+def ensure_schema_once(conn: sqlite3.Connection, db_path: Path) -> None:
+    """Run `ensure_schema` at most once per process per database file."""
+    try:
+        stat = db_path.stat()
+        key: tuple[str, int, int] | None = (
+            str(db_path.resolve()),
+            stat.st_dev,
+            stat.st_ino,
+        )
+    except OSError:
+        key = None  # no file to key on yet; ensure without caching
+    with _schema_lock:
+        if key is not None and key in _schema_ready:
+            return
+        ensure_schema(conn)
+        if key is not None:
+            _schema_ready.add(key)
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
@@ -263,7 +302,13 @@ def fts_search(conn: sqlite3.Connection, query: str, limit: int) -> list[SearchH
     ]
 
 
-def symbol_lookup(conn: sqlite3.Connection, name: str) -> list[Symbol]:
+def symbol_lookup(
+    conn: sqlite3.Connection, name: str, *, limit: int = 100
+) -> list[Symbol]:
+    """Exact match, else prefix fallback; at most `limit + 1` rows (F-24).
+
+    The extra row lets callers detect truncation without a second query.
+    """
     if not name.strip():
         logger.debug("symbol lookup with an empty name -> 0 match(es)")
         return []
@@ -274,14 +319,19 @@ def symbol_lookup(conn: sqlite3.Connection, name: str) -> list[Symbol]:
         JOIN files f ON f.id = s.file_id
         WHERE {where}
         ORDER BY f.path, s.line
+        LIMIT ?
     """
-    rows = conn.execute(select.format(where="s.name = ?"), (name,)).fetchall()
+    rows = conn.execute(select.format(where="s.name = ?"), (name, limit + 1)).fetchall()
     fallback = False
     if not rows:
         fallback = True
         rows = conn.execute(
             select.format(where="s.name LIKE ? ESCAPE '\\'"),
-            (name.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_") + "%",),
+            (
+                name.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
+                + "%",
+                limit + 1,
+            ),
         ).fetchall()
     logger.debug(
         "symbol lookup %r -> %d match(es)%s",
@@ -391,18 +441,55 @@ def record_embedding_state(
     )
 
 
-def chunks_needing_embedding(conn: sqlite3.Connection) -> list[tuple[str, Chunk]]:
-    """(path, chunk) rows with no successful embedding_state record."""
-    rows = conn.execute(
-        """
+def pending_embedding_paths(
+    conn: sqlite3.Connection, *, limit: int = 100, after: str | None = None
+) -> list[str]:
+    """Distinct paths with pending chunks, one keyset page at a time (F-16).
+
+    Keyset (`f.path > after`) rather than offset: successful paths leave the
+    pending set as the caller works, so an offset would skip files.
+    """
+    sql = """
+        SELECT DISTINCT f.path AS path
+        FROM chunks c
+        JOIN files f ON f.id = c.file_id
+        LEFT JOIN embedding_state e ON e.chunk_id = c.id
+        WHERE e.chunk_id IS NULL OR e.status != 'ok'
+    """
+    params: list[Any] = []
+    if after is not None:
+        sql += " AND f.path > ?"
+        params.append(after)
+    sql += " ORDER BY f.path LIMIT ?"
+    params.append(limit)
+    rows = conn.execute(sql, params).fetchall()
+    return [str(row["path"]) for row in rows]
+
+
+def chunks_needing_embedding(
+    conn: sqlite3.Connection, *, paths: Iterable[str] | None = None
+) -> list[tuple[str, Chunk]]:
+    """(path, chunk) rows with no successful embedding_state record.
+
+    `paths` restricts to one page of files so callers never materialise
+    every pending chunk's content at once.
+    """
+    sql = """
         SELECT f.path AS path, c.chunk_index, c.start_line, c.end_line, c.content
         FROM chunks c
         JOIN files f ON f.id = c.file_id
         LEFT JOIN embedding_state e ON e.chunk_id = c.id
         WHERE e.chunk_id IS NULL OR e.status != 'ok'
-        ORDER BY f.path, c.chunk_index
-        """
-    ).fetchall()
+    """
+    params: list[Any] = []
+    path_list = list(paths) if paths is not None else []
+    if paths is not None and not path_list:
+        return []  # an explicit empty page means no files, not every file
+    if path_list:
+        sql += f" AND f.path IN ({','.join('?' for _ in path_list)})"
+        params.extend(path_list)
+    sql += " ORDER BY f.path, c.chunk_index"
+    rows = conn.execute(sql, params).fetchall()
     logger.debug(
         "chunks needing embedding: %d chunk(s) in %d file(s)",
         len(rows),
@@ -424,6 +511,7 @@ def chunks_needing_embedding(conn: sqlite3.Connection) -> list[tuple[str, Chunk]
 
 _COLLECTION_KEY = "qdrant_collection"
 _QDRANT_URL_KEY = "qdrant_url"
+_QDRANT_FINGERPRINT_KEY = "qdrant_fingerprint"
 _BACKEND_KEY = "vector_backend"
 _FAISS_PATH_KEY = "faiss_path"
 _FAISS_DIM_KEY = "faiss_dim"
@@ -434,9 +522,16 @@ _LABEL_SEQ_KEY = "vector_label_seq"
 # Writer liveness, written once at startup and read by readers without an RPC.
 WRITER_PID_KEY = "writer_pid"
 WRITER_STARTED_AT_KEY = "writer_started_at"
+WRITER_CREATE_TIME_KEY = "writer_create_time"
+
+# Symbol-map bookkeeping (see `indexer.backfill_symbols`).
+SYMBOL_MAP_VERSION_KEY = "symbol_map_version"
+SYMBOL_MAP_FAILED_KEY = "symbol_map_failed"
 
 _IDENTITY_KEYS = {
-    "qdrant": (_QDRANT_URL_KEY, _COLLECTION_KEY),
+    # ISS-001: the qdrant binding carries the vector fingerprint as well, because
+    # a pinned collection name does not encode the embedding model.
+    "qdrant": (_QDRANT_URL_KEY, _COLLECTION_KEY, _QDRANT_FINGERPRINT_KEY),
     "faiss": (_FAISS_PATH_KEY, _FAISS_DIM_KEY),
     "sqlite-vec": (_SQLITE_VEC_STORE_KEY, _SQLITE_VEC_DIM_KEY),
 }
@@ -459,25 +554,43 @@ def set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
     )
 
 
+def symbol_backfill_failures(conn: sqlite3.Connection) -> set[str]:
+    """Workspace-relative paths whose last symbol re-parse failed (ISS-003).
+
+    Kept separate from the version stamp so "the map is current" and "every
+    file was parsed" stay independent: a failure is retried on its own, without
+    re-parsing the whole index again.
+    """
+    stored = get_meta(conn, SYMBOL_MAP_FAILED_KEY) or ""
+    return {line for line in stored.splitlines() if line}
+
+
 def ensure_index_identity(
-    conn: sqlite3.Connection, *, backend: str, identity: tuple[str, str]
+    conn: sqlite3.Connection, *, backend: str, identity: tuple[str, ...]
 ) -> bool:
     """Bind the index to one vector store; drop rows whose vectors are gone.
 
-    `identity` is (url, collection) for Qdrant, (path, dim) for FAISS and
-    ("sqlite-vec", dim) for sqlite-vec — whose vectors live in this very
-    database, so the binding deliberately ignores the file path. Rows indexed
-    against another store have no vectors where the next write lands, and the
-    hash/mtime short circuits would never re-embed them, so they must go. A DB
-    with no `vector_backend` row is treated as a different binding, so it is
-    invalidated rather than assumed to belong to some backend.
-    Returns True when the index was invalidated — an earlier binding existed,
-    or rows were present.
+    `identity` is (url, collection, vector fingerprint) for Qdrant, (path, dim)
+    for FAISS and ("sqlite-vec", dim) for sqlite-vec — whose vectors live in this
+    very database, so the binding deliberately ignores the file path. Qdrant needs
+    the third component because a pinned collection name does not encode the
+    embedding model (ISS-001), so two models at one dimension would share a
+    binding and silently mix vector spaces. Rows indexed against another store
+    have no vectors where the next write lands, and the hash/mtime short circuits
+    would never re-embed them, so they must go. A DB with no `vector_backend` row
+    is treated as a different binding, so it is invalidated rather than assumed
+    to belong to some backend. Returns True when the index was invalidated — an
+    earlier binding existed, or rows were present.
     """
     keys = _IDENTITY_KEYS[backend]
-    requested = (str(identity[0]), str(identity[1]))
+    if len(identity) != len(keys):
+        raise ValueError(
+            f"{backend} identity needs {len(keys)} component(s) "
+            f"{keys}, got {identity!r}"
+        )
+    requested = tuple(str(part) for part in identity)
     stored_backend = get_meta(conn, _BACKEND_KEY)
-    stored = (get_meta(conn, keys[0]), get_meta(conn, keys[1]))
+    stored = tuple(get_meta(conn, key) for key in keys)
     if stored_backend == backend and stored == requested:
         logger.debug("index identity unchanged (%s %s)", backend, requested)
         return False
@@ -499,8 +612,8 @@ def ensure_index_identity(
         conn.execute("DELETE FROM files")  # cascades symbols/chunks/embedding_state
         conn.execute("DELETE FROM vector_labels")
     set_meta(conn, _BACKEND_KEY, backend)
-    set_meta(conn, keys[0], requested[0])
-    set_meta(conn, keys[1], requested[1])
+    for key, value in zip(keys, requested, strict=True):
+        set_meta(conn, key, value)
     return invalidated
 
 

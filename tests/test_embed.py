@@ -1,59 +1,24 @@
-import json
 import threading
-import urllib.error
-import urllib.request
 from dataclasses import replace
 from pathlib import Path
 
 import httpx
 import pytest
 
+from conftest import make_settings
 from simple_code_indexer import embed
-from simple_code_indexer.config import IGNORE_DIRS, Settings
+from simple_code_indexer.config import Settings
 from simple_code_indexer.errors import EmbedError
-from simple_code_indexer.registry import get_registry
-
-REAL_EMBED_URL = "http://localhost:8080"
 
 
 def _settings(base_url: str) -> Settings:
-    registry = get_registry()
-    return Settings(
-        workspace_root=Path("/workspace"),
-        index_db_path=Path("/workspace/.simple-ci/index.db"),
-        qdrant_url="http://localhost:6333",
-        qdrant_collection="code_index_2560",
+    return make_settings(
+        Path("/workspace"),
         embed_base_url=base_url,
         embed_model="Qwen3-Embedding-4B-Q6_K",
         embed_dim=2560,
-        embed_timeout_s=15.0,
-        sweep_seconds=45.0,
-        debounce_ms=400,
-        allowed_exts=registry.extension_allowlist(),
-        allowed_filenames=registry.filename_allowlist(),
-        ignore_dirs=IGNORE_DIRS,
+        qdrant_collection="code_index_2560",
     )
-
-
-def _embeddings_reachable() -> bool:
-    try:
-        request = urllib.request.Request(
-            f"{REAL_EMBED_URL}/v1/embeddings",
-            data=b'{"model":"Qwen3-Embedding-4B-Q6_K","input":"ping"}',
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(request, timeout=8) as response:
-            if response.status != 200:
-                return False
-            body = json.loads(response.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
-        return False
-    data = body.get("data") if isinstance(body, dict) else None
-    if not isinstance(data, list) or not data:
-        return False
-    vector = data[0].get("embedding") if isinstance(data[0], dict) else None
-    return isinstance(vector, list) and len(vector) == 2560
 
 
 def test_unreachable_endpoint_raises_and_marks_not_ok() -> None:
@@ -295,19 +260,20 @@ def test_split_for_limit_plain_text() -> None:
     assert all(len(p) <= embed._SAFE_CHARS for p in pieces)
 
 
-@pytest.mark.skipif(not _embeddings_reachable(), reason="embeddings endpoint down")
-def test_real_endpoint_returns_2560_dim() -> None:
-    vectors = embed.embed_texts(_settings(REAL_EMBED_URL), ["alpha", "beta"])
+def test_real_endpoint_returns_configured_dim(live_embed_settings) -> None:
+    """Live (F-22): dim/model come from load_settings(), not a hardcoded 2560."""
+    settings = live_embed_settings
+    vectors = embed.embed_texts(settings, ["alpha", "beta"])
     assert len(vectors) == 2
-    assert all(len(v) == 2560 for v in vectors)
+    assert all(len(v) == settings.embed_dim for v in vectors)
     assert embed.LAST_OK is True
 
 
-@pytest.mark.skipif(not _embeddings_reachable(), reason="embeddings endpoint down")
-def test_real_endpoint_splits_oversized_text() -> None:
-    """A >512-token text still yields exactly one 2560-dim vector (mean-pooled)."""
+def test_real_endpoint_splits_oversized_text(live_embed_settings) -> None:
+    """A >512-token text still yields exactly one configured-dim vector."""
+    settings = live_embed_settings
     long_text = "def handler(request):\n    return request.value\n" * 80
     assert len(long_text) > embed._SAFE_CHARS
-    vectors = embed.embed_texts(_settings(REAL_EMBED_URL), [long_text])
+    vectors = embed.embed_texts(settings, [long_text])
     assert len(vectors) == 1
-    assert len(vectors[0]) == 2560
+    assert len(vectors[0]) == settings.embed_dim

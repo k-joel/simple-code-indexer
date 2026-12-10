@@ -4,11 +4,11 @@ from pathlib import Path
 
 import pytest
 
+from conftest import make_settings
 from simple_code_indexer import db, faiss_store
-from simple_code_indexer.config import IGNORE_DIRS, Settings, faiss_index_path
+from simple_code_indexer.config import Settings, faiss_index_path
 from simple_code_indexer.errors import VectorStoreUnavailable
 from simple_code_indexer.models import Chunk, FileRecord, VectorHit
-from simple_code_indexer.registry import get_registry
 
 DIM = 8
 PATH = "src/a.cpp"
@@ -26,22 +26,7 @@ def _fresh_store():
 
 
 def _settings(tmp_path: Path, *, dim: int = DIM) -> Settings:
-    registry = get_registry()
-    return Settings(
-        workspace_root=tmp_path,
-        index_db_path=tmp_path / ".simple-ci" / "index.db",
-        qdrant_url="http://localhost:6333",
-        qdrant_collection="code_index_test",
-        embed_base_url="http://localhost:1",
-        embed_model="test-model",
-        embed_dim=dim,
-        embed_timeout_s=15.0,
-        sweep_seconds=45.0,
-        debounce_ms=400,
-        allowed_exts=registry.extension_allowlist(),
-        allowed_filenames=registry.filename_allowlist(),
-        ignore_dirs=IGNORE_DIRS,
-    )
+    return make_settings(tmp_path, embed_dim=dim)
 
 
 def _chunk(index: int) -> Chunk:
@@ -106,6 +91,58 @@ def test_upsert_search_delete_roundtrip(tmp_path: Path) -> None:
     assert _label_rows(settings) == []
     assert faiss_store._index is not None
     assert faiss_store._index.ntotal == 0
+
+
+def test_failed_add_still_marks_dirty_after_db_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-25: _dirty is set after the DB commit, before index mutation."""
+    settings = _settings(tmp_path)
+    faiss_store.upsert_chunks(settings, PATH, [(_chunk(0), _unit(0))])
+    faiss_store.flush(settings)
+    assert faiss_store._dirty is False
+
+    real_index = faiss_store._index
+
+    class ExplodingIndex:
+        def __getattr__(self, name):
+            return getattr(real_index, name)
+
+        def add_with_ids(self, vectors, labels):
+            raise RuntimeError("add failed")
+
+    monkeypatch.setattr(faiss_store, "_index", ExplodingIndex())
+    with pytest.raises(VectorStoreUnavailable):
+        faiss_store.upsert_chunks(settings, PATH, [(_chunk(0), _unit(1))])
+    assert faiss_store._dirty is True
+
+
+def test_reconcile_and_flush_noop_clear_stale_failure(tmp_path: Path) -> None:
+    """F-23: successful reconcile / flush-noop must not leave LAST_OK=False."""
+    settings = _settings(tmp_path)
+    _seed_db(settings)
+    faiss_store.LAST_OK = False
+    faiss_store.reconcile(settings)
+    assert faiss_store.LAST_OK is True
+
+    faiss_store.upsert_chunks(settings, PATH, [(_chunk(0), _unit(0))])
+    faiss_store.flush(settings)
+    faiss_store.LAST_OK = False
+    faiss_store.flush(settings)  # nothing dirty: successful no-op
+    assert faiss_store.LAST_OK is True
+
+
+def test_search_overfetches_past_orphan_labels(tmp_path: Path) -> None:
+    """F-25: limit=2 returns 2 valid hits even when the top hit is orphaned."""
+    settings = _settings(tmp_path)
+    faiss_store.upsert_chunks(settings, PATH, [(_chunk(i), _unit(i)) for i in range(6)])
+    # Orphan the top-scoring label by dropping only its DB mapping.
+    with db.connect(settings.index_db_path) as conn, conn:
+        db.delete_vector_labels(conn, PATH, [0])
+
+    hits = faiss_store.search(settings, _unit(0), 2)
+    assert len(hits) == 2
+    assert all(hit.chunk_index != 0 for hit in hits)
 
 
 def test_scores_are_cosine_similarity(tmp_path: Path) -> None:

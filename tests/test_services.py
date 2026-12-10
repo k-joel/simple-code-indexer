@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 
+from conftest import make_settings
 from simple_code_indexer import services
-from simple_code_indexer.config import IGNORE_DIRS, ManagedService, Settings
-from simple_code_indexer.registry import get_registry
+from simple_code_indexer.config import ManagedService, Settings
 
 
 class Result:
@@ -81,6 +81,15 @@ def _reset_state() -> Iterator[None]:
 def _fast_time(monkeypatch) -> None:
     monkeypatch.setattr(services, "_clock", Clock())
     monkeypatch.setattr(services, "_sleep", lambda _seconds: None)
+    # Embedding probes try GET /v1/models first (T-4); default it to 404 so
+    # _http_post stubs below stay the decision point, hermetically.
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        services.httpx,
+        "get",
+        lambda *args, **kwargs: SimpleNamespace(status_code=404),
+    )
 
 
 def _settings(
@@ -91,21 +100,12 @@ def _settings(
     api_key: str | None = None,
     timeout: float = 45.0,
 ) -> Settings:
-    registry = get_registry()
-    return Settings(
-        workspace_root=tmp_path,
-        index_db_path=tmp_path / ".simple-ci" / "index.db",
+    del timeout  # accepted for call-site compatibility; not a Settings field
+    return make_settings(
+        tmp_path,
         qdrant_url="http://127.0.0.1:6333",
-        qdrant_collection="code_index_test",
         embed_base_url="http://127.0.0.1:8080",
-        embed_model="test-model",
         embed_dim=1024,
-        embed_timeout_s=15.0,
-        sweep_seconds=45.0,
-        debounce_ms=400,
-        allowed_exts=registry.extension_allowlist(),
-        allowed_filenames=registry.filename_allowlist(),
-        ignore_dirs=IGNORE_DIRS,
         embed_api_key=api_key,
         embedding_service=embedding,
         qdrant_service=qdrant,
@@ -321,3 +321,67 @@ def test_qdrant_probe_falls_back_to_collections(tmp_path: Path, monkeypatch) -> 
     assert urls[0].endswith("/healthz")
     assert urls[-1].endswith("/collections")
     assert services.LAST_STATE["qdrant"] == "running"
+
+
+def test_http_probe_requires_a_2xx_status(monkeypatch) -> None:
+    """T-4: 401/404/500 are answering-but-not-healthy, never ready."""
+    from types import SimpleNamespace
+
+    for status, expected in [
+        (200, True),
+        (201, True),
+        (401, False),
+        (404, False),
+        (500, False),
+    ]:
+        monkeypatch.setattr(
+            services.httpx,
+            "get",
+            lambda *a, _s=status, **k: SimpleNamespace(status_code=_s),
+        )
+        assert services._http_get("http://x/healthz", 1.0) is expected
+        monkeypatch.setattr(
+            services.httpx,
+            "post",
+            lambda *a, _s=status, **k: SimpleNamespace(status_code=_s),
+        )
+        assert services._http_post("http://x/v1/embeddings", {}, {}, 1.0) is expected
+
+
+def test_embedding_probe_prefers_models_over_a_paid_ping(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """T-4: /v1/models 2xx means ready without an embedding POST."""
+    seen: list[str] = []
+    monkeypatch.setattr(
+        services,
+        "_http_get",
+        lambda url, timeout, headers=None: seen.append(url) or True,
+    )
+
+    def _post(*args) -> bool:
+        raise AssertionError("paid embedding ping must not run")
+
+    monkeypatch.setattr(services, "_http_post", _post)
+    assert services._probe("embedding", _settings(tmp_path)) is True
+    assert seen == ["http://127.0.0.1:8080/v1/models"]
+
+
+def test_wait_ready_backs_off_exponentially(tmp_path: Path, monkeypatch) -> None:
+    """T-4: poll sleeps double 0.5s -> 1s -> 2s (capped) instead of fixed 0.5s."""
+    sleeps: list[float] = []
+    now = [0.0]
+
+    def fake_clock() -> float:
+        return now[0]
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(services, "_clock", fake_clock)
+    monkeypatch.setattr(services, "_sleep", fake_sleep)
+    monkeypatch.setattr(services, "_probe", lambda kind, settings: False)
+
+    assert services._wait_ready("embedding", _settings(tmp_path), 4.0) is False
+    assert sleeps[:3] == [0.5, 1.0, 2.0]

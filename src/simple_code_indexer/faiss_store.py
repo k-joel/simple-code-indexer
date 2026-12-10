@@ -221,6 +221,10 @@ def upsert_chunks(
                 ]
                 db.delete_vector_labels(conn, path, stale)
                 db.mark_vectors_dirty(conn, labels)
+            # F-25: mark dirty right after the DB commit, *before* mutating
+            # the in-memory index — if add_with_ids raises, flush must still
+            # persist the post-delete index instead of seeing _dirty=False.
+            _dirty = True
             assert _index is not None
             # add_with_ids appends, so an existing id must be removed first or
             # a re-index would leave two vectors for the same chunk.
@@ -228,7 +232,6 @@ def upsert_chunks(
             if existing:
                 _index.remove_ids(np.asarray(existing, dtype="int64"))
             _index.add_with_ids(vectors, np.asarray(labels, dtype="int64"))
-            _dirty = True
             logger.debug(
                 "faiss upsert %s: %d vector(s), %d replaced, %d stale, %d ms",
                 path,
@@ -258,11 +261,13 @@ def delete_by_path(settings: Settings, path: str) -> None:
                 db.ensure_schema(conn)
                 rows = db.vector_label_rows(conn, path)
                 labels = [label for label, _ in rows]
+                # F-25 mirror: dirty before the in-memory mutation, not only
+                # after the transaction commits.
+                _dirty = _dirty or bool(labels)
                 if labels:
                     assert _index is not None
                     _index.remove_ids(np.asarray(labels, dtype="int64"))
                 db.delete_vector_labels(conn, path, [index for _, index in rows])
-            _dirty = _dirty or bool(labels)
             logger.debug("faiss delete %s: %d label(s)", path, len(labels))
         except VectorStoreUnavailable:
             LAST_OK = False
@@ -279,34 +284,41 @@ def _hits_from_index(
     """Search one loaded index and map labels through the read-only SQLite view."""
     ntotal = int(index.ntotal)
     k = 0
-    pairs: list[tuple[int, float]] = []
     hits: list[VectorHit] = []
-    if ntotal:
-        k = max(1, min(int(limit), ntotal))
-        scores, labels = index.search(query, k)
-        pairs = [
-            (int(label), float(score))
-            for label, score in zip(labels[0], scores[0], strict=True)
-            if int(label) != -1
-        ]
-        if pairs:
-            with db.try_connect_readonly(settings.index_db_path) as conn:
-                mapping = (
-                    db.vector_paths_for_labels(conn, [label for label, _ in pairs])
-                    if conn is not None
-                    else {}
-                )
-            for label, score in pairs:
-                mapped = mapping.get(label)
-                if mapped is not None:
-                    hits.append(
-                        VectorHit(
-                            path=mapped[0],
-                            chunk_index=mapped[1],
-                            score=score,
-                        )
+    if ntotal and limit > 0:
+        fetch = min(max(1, int(limit)), ntotal)
+        # F-25: widen the fetch until `limit` mapped hits, exhaustion, or
+        # the whole index — orphan ids must not shrink the result set.
+        while True:
+            k = fetch
+            scores, labels = index.search(query, k)
+            pairs = [
+                (int(label), float(score))
+                for label, score in zip(labels[0], scores[0], strict=True)
+                if int(label) != -1
+            ]
+            hits = []
+            if pairs:
+                with db.try_connect_readonly(settings.index_db_path) as conn:
+                    mapping = (
+                        db.vector_paths_for_labels(conn, [label for label, _ in pairs])
+                        if conn is not None
+                        else {}
                     )
-    return hits, ntotal, k
+                for label, score in pairs:
+                    mapped = mapping.get(label)
+                    if mapped is not None:
+                        hits.append(
+                            VectorHit(
+                                path=mapped[0],
+                                chunk_index=mapped[1],
+                                score=score,
+                            )
+                        )
+            if len(hits) >= limit or k >= ntotal:
+                break
+            fetch = min(fetch * 2, ntotal)
+    return hits[:limit] if limit > 0 else [], ntotal, k
 
 
 def _query_vector(settings: Settings, vector: list[float]) -> Any:
@@ -446,7 +458,7 @@ def vector_index_age_s(settings: Settings) -> float | None:
 
 def reconcile(settings: Settings) -> int:
     """Flag chunks whose vector may have been lost with the last unflushed writes."""
-    global _reset_on_load
+    global LAST_OK, _reset_on_load
 
     with _lock:
         _ensure_locked(settings)
@@ -456,9 +468,12 @@ def reconcile(settings: Settings) -> int:
                 if _reset_on_load:
                     db.mark_all_vectors_dirty(conn)
                     _reset_on_load = False
-                return db.flag_chunks_for_reembed(conn)
+                flagged = db.flag_chunks_for_reembed(conn)
         except sqlite3.Error as exc:
+            LAST_OK = False
             raise VectorStoreUnavailable(f"reconcile failed: {exc}") from exc
+    LAST_OK = True  # F-23: a successful reconcile clears a stale failure
+    return flagged
 
 
 def flush(settings: Settings) -> None:
@@ -471,7 +486,10 @@ def flush(settings: Settings) -> None:
     global LAST_OK, _dirty
 
     with _lock:
-        if _index is None or not _dirty:
+        if _index is None:
+            return
+        if not _dirty:
+            LAST_OK = True  # F-23: flush-noop is a success, not a stale failure
             return
         path = _index_path or faiss_index_path(settings)
         started = time.perf_counter()
