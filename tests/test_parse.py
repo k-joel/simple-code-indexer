@@ -46,6 +46,15 @@ def load_widget(path: str) -> Widget:
 """
 
 
+def test_extract_symbols_handles_multibyte_offsets() -> None:
+    """F-03: byte-offset slicing must not corrupt text after multibyte chars."""
+    source = 'CAFÉ = "☕☕☕"\n\n\ndef café_münchen() -> None:\n    return None\n'
+    symbols = extract_symbols(Path("a.py"), source)
+    by_name = {s.name: s for s in symbols}
+    assert "café_münchen" in by_name
+    assert by_name["café_münchen"].signature == "def café_münchen() -> None"
+
+
 def test_detect_language() -> None:
     assert detect_language(Path("a/b.cpp")) == "cpp"
     assert detect_language(Path("a/b.hpp")) == "cpp"
@@ -395,9 +404,65 @@ def test_an_unquoted_lang_attribute_also_upgrades_to_typescript() -> None:
 
 def test_a_dotted_twig_macro_keeps_its_full_name() -> None:
     """Twig's `method` child only holds the first segment of `forms.input`."""
-    source = "{% macro forms.input(name) %}{% endmacro %}\n"
+    source = "{% macro forms.input(name) %}\n{{ name }}\n{% endmacro %}\n"
     symbols = extract_symbols(Path("Forms.twig"), source)
     assert [(s.name, s.kind) for s in symbols] == [("forms.input", "macro")]
+    # F-25: signature is the header line, not the whole macro body.
+    assert symbols[0].signature is not None
+    assert "endmacro" not in symbols[0].signature
+
+
+def test_failed_grammar_load_is_negatively_cached(monkeypatch) -> None:
+    """F-17: a failing get_parser is retried once per backoff window, not per file."""
+    import tree_sitter_language_pack
+
+    calls: list[str] = []
+
+    def failing_get_parser(lang: str):
+        calls.append(lang)
+        raise RuntimeError("no such grammar")
+
+    monkeypatch.setattr(tree_sitter_language_pack, "get_parser", failing_get_parser)
+    lang = "definitely-not-a-real-grammar"
+    parse._parsers.pop(lang, None)
+    parse._parser_failures.pop(lang, None)
+    try:
+        for _ in range(3):
+            with pytest.raises(RuntimeError):
+                parse._parser(lang)
+        assert calls == [lang]  # one attempt, then the negative cache answers
+    finally:
+        parse._parsers.pop(lang, None)
+        parse._parser_failures.pop(lang, None)
+
+
+def test_deeply_nested_declarator_does_not_recurse() -> None:
+    """F-17: _contains_function_declarator is iterative like tsutil.walk."""
+    from types import SimpleNamespace
+
+    from simple_code_indexer.languages.extractors import (
+        _contains_function_declarator,
+    )
+
+    target = SimpleNamespace(type="function_declarator", children=[])
+    node = target
+    for _ in range(5000):
+        node = SimpleNamespace(type="pointer_declarator", children=[node])
+    root = SimpleNamespace(type="declaration", children=[node])
+
+    assert _contains_function_declarator(root) is target
+
+
+def test_extraction_failure_falls_back_to_regex_symbols(monkeypatch) -> None:
+    """F-17: parse/extraction errors share the loader's fail-soft boundary."""
+
+    class BadParser:
+        def parse(self, _source: bytes):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(parse, "_parser", lambda _lang: BadParser())
+    symbols = extract_symbols(Path("a.py"), "def fallback_fn():\n    pass\n")
+    assert [(s.name, s.kind) for s in symbols] == [("fallback_fn", "function")]
 
 
 def test_injections_are_only_followed_for_flagged_hosts() -> None:

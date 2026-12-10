@@ -96,7 +96,7 @@ class WriterRuntime:
         backend = vector_store.backend(settings)
         phase = time.monotonic()
         with db.connect(settings.index_db_path) as conn:
-            db.ensure_schema(conn)
+            db.ensure_schema_once(conn, settings.index_db_path)
             with conn:
                 invalidated = db.ensure_index_identity(
                     conn,
@@ -154,6 +154,10 @@ class WriterRuntime:
         # sha256 and (mtime, size) checks would skip those files forever. Queued
         # before the sweep so the backfill re-parses once and the sweep then only
         # picks up files that genuinely changed.
+        # Capture the sweep generation before queueing (ISS-004): a thread that
+        # captures after the startup sweep completed would never queue periodic
+        # sweeps, because the generation it compares against never advances.
+        startup_generation = indexer.SWEEP_GENERATION
         if _symbol_maps_stale(settings):
             work_queue.put(indexer.SYMBOLS_REQUEST)
         work_queue.put(indexer.SWEEP_REQUEST)
@@ -161,19 +165,20 @@ class WriterRuntime:
         logger.info("startup: watcher started")
         self._sweep_thread = threading.Thread(
             target=_periodic_sweep,
-            args=(settings, work_queue, self._stop),
+            args=(settings, work_queue, self._stop, startup_generation),
             name="sweep-timer",
             daemon=True,
         )
         self._sweep_thread.start()
 
-        _set_writer_meta(
-            settings,
-            **{
-                db.WRITER_PID_KEY: str(os.getpid()),
-                db.WRITER_STARTED_AT_KEY: self._started_at_iso,
-            },
-        )
+        writer_meta = {
+            db.WRITER_PID_KEY: str(os.getpid()),
+            db.WRITER_STARTED_AT_KEY: self._started_at_iso,
+        }
+        create_time = parent_watch.process_create_time(os.getpid())
+        if create_time is not None:
+            writer_meta[db.WRITER_CREATE_TIME_KEY] = str(create_time)
+        _set_writer_meta(settings, **writer_meta)
         logger.info("writer runtime ready (pid=%d)", os.getpid())
 
     def stop(self) -> None:
@@ -189,10 +194,13 @@ class WriterRuntime:
         self._stop.set()
         self._join(self._probe_thread, PROBE_JOIN_TIMEOUT_S)
         self._join(self._sweep_thread, 2.0)
-        self._join(self._writer_thread, DRAIN_TIMEOUT_S)
+        # F-06: the lease must never be released under a still-running
+        # writer. Join unboundedly (in slices, logged) rather than timing
+        # out into flush+release while the writer may still write.
+        self._join_writer()
         _set_writer_meta(
             self.settings,
-            **{db.WRITER_PID_KEY: ""},
+            **{db.WRITER_PID_KEY: "", db.WRITER_CREATE_TIME_KEY: ""},
         )
         try:
             vector_store.flush(self.settings)
@@ -216,7 +224,7 @@ class WriterRuntime:
             "role": "writer",
             "writer_pid": os.getpid() if alive else None,
             "writer_ok": alive,
-            "writer_age_s": 0.0 if alive else None,
+            "writer_age_s": (time.monotonic() - self._started_at) if alive else None,
             "watcher_alive": watcher.is_alive(),
             "last_sweep": indexer.LAST_SWEEP,
             "ignored_dirs": stats.ignored_dirs if stats else 0,
@@ -234,6 +242,20 @@ class WriterRuntime:
         thread.join(timeout)
         if thread.is_alive():
             logger.warning("thread %s did not stop within %.0f s", thread.name, timeout)
+
+    def _join_writer(self) -> None:
+        """Join the writer thread; never give up while it may still write."""
+        thread = self._writer_thread
+        if thread is None:
+            return
+        thread.join(DRAIN_TIMEOUT_S)
+        while thread.is_alive():
+            logger.warning(
+                "writer thread still running after %.0f s drain; "
+                "holding the lease and continuing to join",
+                DRAIN_TIMEOUT_S,
+            )
+            thread.join(5.0)
 
 
 def _set_writer_meta(settings: Settings, **values: str) -> None:
@@ -264,6 +286,7 @@ def writer_state(settings: Settings) -> dict[str, Any]:
                 return result
             pid = db.get_meta(conn, db.WRITER_PID_KEY)
             started_at = db.get_meta(conn, db.WRITER_STARTED_AT_KEY)
+            create_time_raw = db.get_meta(conn, db.WRITER_CREATE_TIME_KEY)
     except sqlite3.Error:
         logger.debug("cannot read the writer state", exc_info=True)
         return result
@@ -278,19 +301,21 @@ def writer_state(settings: Settings) -> dict[str, Any]:
             result["writer_age_s"] = max(0.0, time.time() - started.timestamp())
         except ValueError:
             result["writer_age_s"] = None
-    result["writer_ok"] = _pid_alive(result["writer_pid"])
+    create_time: float | None = None
+    if create_time_raw:
+        try:
+            create_time = float(create_time_raw)
+        except ValueError:
+            create_time = None
+    result["writer_ok"] = _pid_alive(result["writer_pid"], create_time)
     return result
 
 
-def _pid_alive(pid: int | None) -> bool:
-    """True when `pid` names a live process; PID-reuse safe where psutil can tell."""
+def _pid_alive(pid: int | None, create_time: float | None = None) -> bool:
+    """True when `pid` is the live process recorded at writer startup (F-15)."""
     if pid is None:
         return False
-    process = parent_watch.watch_process(pid)
-    if process is None:
-        return False
-    process.close()
-    return True
+    return parent_watch.pid_alive(pid, create_time)
 
 
 def vector_index_age(settings: Settings) -> float | None:
@@ -313,6 +338,7 @@ def _periodic_sweep(
     settings: Settings,
     work_queue: indexer.WorkQueue,
     stop_event: threading.Event,
+    initial_generation: int | None = None,
 ) -> None:
     """Request reconciliation sweeps on a schedule that backs off when idle."""
     if not settings.sweep_enabled:
@@ -321,7 +347,7 @@ def _periodic_sweep(
             "every %.0f s",
             indexer.DORMANT_POLL_S,
         )
-        _dormant_sweep(settings, work_queue, stop_event)
+        _dormant_sweep(settings, work_queue, stop_event, initial_generation)
         return
     base = settings.sweep_seconds
     logger.info(
@@ -331,7 +357,9 @@ def _periodic_sweep(
     )
     delay = base
     events = indexer.watcher_activity()
-    generation = indexer.SWEEP_GENERATION
+    generation = (
+        indexer.SWEEP_GENERATION if initial_generation is None else initial_generation
+    )
     while not stop_event.is_set():
         if stop_event.wait(delay):
             return
@@ -346,6 +374,11 @@ def _periodic_sweep(
         idle = indexer.watcher_activity() == events or not changed
         delay = indexer.next_sweep_delay(base, delay, idle=idle)
         events = indexer.watcher_activity()
+        # F-14: do not pile requests behind a sweep that has not run yet
+        # (same guard as the dormant path). `generation` only advances when
+        # a request is actually queued.
+        if indexer.SWEEP_GENERATION <= generation:
+            continue
         generation = indexer.SWEEP_GENERATION
         try:
             if _request_sweep(work_queue, stop_event):
@@ -359,11 +392,14 @@ def _dormant_sweep(
     settings: Settings,
     work_queue: indexer.WorkQueue,
     stop_event: threading.Event,
+    initial_generation: int | None = None,
 ) -> None:
     """Disabled sweeps: run one only while embeddings are behind."""
     delay = indexer.DORMANT_POLL_S
     pending_before: int | None = None
-    generation = indexer.SWEEP_GENERATION
+    generation = (
+        indexer.SWEEP_GENERATION if initial_generation is None else initial_generation
+    )
     while not stop_event.is_set():
         if stop_event.wait(delay):
             return
@@ -397,16 +433,25 @@ def _symbol_maps_stale(settings: Settings) -> bool:
 
     The stamp lives in `meta`; it is written by `indexer.backfill_symbols`, which
     the writer queue drives. A database that does not exist yet is not stale —
-    the startup sweep indexes everything with the current map anyway.
+    the startup sweep indexes everything with the current map anyway. Files that
+    failed their last re-parse are recorded separately and keep the backfill
+    armed without un-stamping the version (ISS-003).
     """
     if not settings.index_db_path.exists():
         return False
     try:
         with db.connect(settings.index_db_path) as conn:
-            stored = db.get_meta(conn, "symbol_map_version")
+            stored = db.get_meta(conn, db.SYMBOL_MAP_VERSION_KEY)
+            failed = db.symbol_backfill_failures(conn)
     except sqlite3.Error:
         logger.debug("cannot read symbol map version", exc_info=True)
         return False
+    if failed:
+        logger.info(
+            "symbol maps: retrying %d file(s) whose last re-parse failed",
+            len(failed),
+        )
+        return True
     if stored == catalog.SYMBOL_MAP_VERSION:
         return False
     logger.info(

@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 from tree_sitter_language_pack import has_language
 
+from conftest import make_settings
 from simple_code_indexer.languages import catalog
 from simple_code_indexer.registry import load_registry
 
@@ -36,6 +37,12 @@ KINDS = _generator.SYMBOL_KINDS
 
 def test_catalog_version_is_set() -> None:
     assert isinstance(catalog.VERSION, str) and catalog.VERSION
+
+
+def test_catalog_versions_match_the_generator() -> None:
+    """F-21: bumping CATALOG_VERSION without regenerating must fail here."""
+    assert catalog.VERSION == _generator.CATALOG_VERSION
+    assert catalog.SYMBOL_MAP_VERSION == _generator.SYMBOL_MAP_VERSION
 
 
 def test_entries_have_name_and_grammar() -> None:
@@ -186,26 +193,17 @@ def test_extensionless_languages_are_still_catalogued() -> None:
 
 def test_catalog_reconcile_drops_denied_and_stale_rows(tmp_path: Path) -> None:
     from simple_code_indexer import db, runtime
-    from simple_code_indexer.config import IGNORE_DIRS, Settings
     from simple_code_indexer.models import FileRecord
 
     (tmp_path / "keep.py").write_text("x = 1\n", encoding="utf-8")
     (tmp_path / "gone.md").write_text("# doc\n", encoding="utf-8")
-    registry = load_registry()
-    settings = Settings(
-        workspace_root=tmp_path,
-        index_db_path=tmp_path / ".simple-ci" / "index.db",
-        qdrant_url="http://localhost:6333",
+    settings = make_settings(
+        tmp_path,
         qdrant_collection="c",
-        embed_base_url="http://localhost:1",
         embed_model="m",
-        embed_dim=8,
         embed_timeout_s=1.0,
         sweep_seconds=0.0,
         debounce_ms=10,
-        allowed_exts=registry.extension_allowlist(),
-        ignore_dirs=IGNORE_DIRS,
-        allowed_filenames=registry.filename_allowlist(),
     )
     with db.connect(settings.index_db_path) as conn, conn:
         db.ensure_schema(conn)

@@ -3,11 +3,11 @@ from pathlib import Path
 
 import pytest
 
+from conftest import make_settings
 from simple_code_indexer import db, embed, indexer
-from simple_code_indexer.config import IGNORE_DIRS, Settings
+from simple_code_indexer.config import Settings
 from simple_code_indexer.errors import EmbedError
 from simple_code_indexer.ignore import IgnoreRules
-from simple_code_indexer.registry import get_registry
 
 
 @pytest.fixture(autouse=True)
@@ -21,21 +21,11 @@ def _no_embed_network(monkeypatch) -> None:
 
 
 def _settings(workspace: Path) -> Settings:
-    registry = get_registry()
-    return Settings(
-        workspace_root=workspace,
-        index_db_path=workspace / ".simple-ci" / "index.db",
-        qdrant_url="http://localhost:6333",
-        qdrant_collection="code_index_2560",
-        embed_base_url="http://localhost:1",  # hermetic: fail-soft embed path
+    return make_settings(
+        workspace,
         embed_model="Qwen3-Embedding-4B-Q6_K",
         embed_dim=2560,
-        embed_timeout_s=15.0,
-        sweep_seconds=45.0,
-        debounce_ms=400,
-        allowed_exts=registry.extension_allowlist(),
-        allowed_filenames=registry.filename_allowlist(),
-        ignore_dirs=IGNORE_DIRS,
+        qdrant_collection="code_index_2560",
         vector_store="qdrant",
     )
 

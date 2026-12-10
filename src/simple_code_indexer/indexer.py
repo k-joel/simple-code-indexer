@@ -8,6 +8,7 @@ import logging
 import os
 import queue
 import sqlite3
+import stat as stat_module
 import threading
 import time
 from collections.abc import Iterator
@@ -34,6 +35,11 @@ SWEEP_GENERATION = 0
 
 # Minimum idle spacing between drain-triggered vector flushes.
 FLUSH_DEBOUNCE_S = 30.0
+
+# Files larger than this are skipped (with a warning) instead of being read
+# whole into the single writer thread (T-3b). Generous on purpose: real
+# source files are far smaller, and a skipped file is visible in the log.
+MAX_FILE_BYTES = 10 * 1024 * 1024
 
 # Sweep pacing: an enabled periodic sweep doubles its interval while the
 # workspace stays idle, up to this cap. With sweeps disabled a dormant timer
@@ -124,10 +130,27 @@ def new_work_queue(maxsize: int = 500) -> WorkQueue:
     return queue.Queue(maxsize=maxsize)
 
 
+# Resolved workspace roots by their (unresolved) spelling (F-16): resolving
+# the root per file paid a realpath storm on first index.
+_resolved_roots: dict[Path, Path] = {}
+
+
+def _resolved_root(workspace_root: Path) -> Path:
+    cached = _resolved_roots.get(workspace_root)
+    if cached is None:
+        cached = workspace_root.resolve()
+        _resolved_roots[workspace_root] = cached
+    return cached
+
+
 def relative_path(settings: Settings, path: Path) -> str | None:
     """Workspace-relative POSIX path, or None when outside the workspace."""
     try:
-        return path.resolve().relative_to(settings.workspace_root.resolve()).as_posix()
+        return (
+            path.resolve()
+            .relative_to(_resolved_root(settings.workspace_root))
+            .as_posix()
+        )
     except ValueError:
         return None
 
@@ -181,6 +204,8 @@ def index_one_file(
     settings: Settings,
     path: Path,
     rules: IgnoreRules | None = None,
+    *,
+    skip_embed: bool = False,
 ) -> IndexOutcome:
     """Parse + store one file; hash short-circuit on no-op saves."""
     start = time.perf_counter()
@@ -211,6 +236,25 @@ def index_one_file(
         or rules.is_ignored(rel)
     ):
         return done("skipped_filtered")
+    # T-3b guard *before* reading (hash-before-stat stays the correctness
+    # anchor for the unchanged check below; this only bounds the damage):
+    # a FIFO/no-size file would otherwise block the writer thread forever.
+    try:
+        file_stat = path.stat()
+    except OSError:
+        logger.warning("cannot read %s", path, exc_info=True)
+        return done("error")
+    if not stat_module.S_ISREG(file_stat.st_mode):
+        logger.warning("skipping non-regular file %s", path)
+        return done("skipped_filtered")
+    if file_stat.st_size > MAX_FILE_BYTES:
+        logger.warning(
+            "skipping oversized file %s (%d bytes > %d limit)",
+            path,
+            file_stat.st_size,
+            MAX_FILE_BYTES,
+        )
+        return done("skipped_filtered")
     try:
         data = path.read_bytes()
     except OSError:
@@ -221,7 +265,7 @@ def index_one_file(
     source = data.decode("utf-8", errors="replace")
     try:
         with db.connect(settings.index_db_path) as conn:
-            db.ensure_schema(conn)
+            db.ensure_schema_once(conn, settings.index_db_path)
             if db.file_hash(conn, rel) == digest:
                 return done("skipped_unchanged")
             record = FileRecord(
@@ -246,14 +290,17 @@ def index_one_file(
                 file_id = db.upsert_file(conn, record)
                 db.replace_file_symbols(conn, file_id, symbols)
                 db.replace_file_chunks(conn, file_id, chunks)
-        _embed_and_store(settings, rel, chunks)
+        # skip_embed is the sweep circuit breaker (T-3b): lexical rows are
+        # stored, chunks stay pending, and reembed_pending retries them.
+        if not skip_embed:
+            _embed_and_store(settings, rel, chunks)
         return done(
             "indexed",
-            f": {len(data)} byte(s), {len(source.splitlines())} line(s), "
+            f": {len(data)} byte(s), {source.count(chr(10))} line(s), "
             f"{len(symbols)} symbol(s), {len(chunks)} chunk(s), "
             f"language={record.language}",
         )
-    except (sqlite3.Error, OSError, ValueError):
+    except (sqlite3.Error, OSError, ValueError, RecursionError):
         logger.exception("failed to index %s", path)
         return done("error")
 
@@ -307,7 +354,10 @@ def _embed_and_store(settings: Settings, rel: str, chunks: list[Chunk]) -> bool:
             ]
             db.record_embedding_state(conn, rows)
     except sqlite3.Error:
+        # The chunks stay pending; report failure so paging callers stop
+        # instead of re-reading the same page forever (ISS-001).
         logger.warning("embedding_state update failed for %s", rel, exc_info=True)
+        return False
     return status == "ok"
 
 
@@ -328,27 +378,41 @@ def reembed_pending(settings: Settings) -> int:
     the first failure: the service is down for the rest too, and the next sweep
     retries the remainder.
     """
-    with db.connect(settings.index_db_path) as conn:
-        db.ensure_schema(conn)
-        pending = db.chunks_needing_embedding(conn)
-    by_path: dict[str, list[Chunk]] = {}
-    for rel, chunk in pending:
-        by_path.setdefault(rel, []).append(chunk)
-    logger.debug(
-        "re-embed pass: %d pending chunk(s) in %d file(s)",
-        len(pending),
-        len(by_path),
-    )
+    # T-3b: page by path (100 files at a time) instead of materialising
+    # every pending chunk's content up front. Keyset paging (ISS-001): the
+    # cursor advances past each page whether or not its paths cleared, so a
+    # path that stays pending cannot livelock the pass; it retries next sweep.
     reembedded = 0
-    for rel, chunks in by_path.items():
-        if not _embed_and_store(settings, rel, chunks):
-            logger.debug(
-                "re-embed stopped at %s; %d file(s) not retried",
-                rel,
-                len(by_path) - reembedded - 1,
-            )
+    cursor: str | None = None
+    while True:
+        with db.connect(settings.index_db_path) as conn:
+            db.ensure_schema_once(conn, settings.index_db_path)
+            page = db.pending_embedding_paths(conn, limit=100, after=cursor)
+            if not page:
+                break
+            cursor = page[-1]
+            pending = db.chunks_needing_embedding(conn, paths=page)
+        by_path: dict[str, list[Chunk]] = {}
+        for rel, chunk in pending:
+            by_path.setdefault(rel, []).append(chunk)
+        logger.debug(
+            "re-embed pass: %d pending chunk(s) in %d file(s) (page)",
+            len(pending),
+            len(by_path),
+        )
+        failed = False
+        for rel, chunks in by_path.items():
+            if not _embed_and_store(settings, rel, chunks):
+                logger.debug(
+                    "re-embed stopped at %s after %d file(s); rest retry next sweep",
+                    rel,
+                    reembedded,
+                )
+                failed = True
+                break
+            reembedded += 1
+        if failed:
             break
-        reembedded += 1
     if reembedded:
         logger.info("re-embedded pending chunks for %d file(s)", reembedded)
     return reembedded
@@ -367,37 +431,86 @@ def backfill_symbols(settings: Settings) -> int:
     store, so an upgrade costs one parse per file and no embedding work. Files
     that can no longer be read (deleted, ignored, outside the workspace) are
     skipped; the next sweep removes the stale rows.
+
+    A file that still exists but cannot be read or written is recorded in
+    `meta.symbol_map_failed` and retried on the next startup, so one unreadable
+    file cannot keep the whole index re-parsing forever (ISS-003).
     """
     with db.connect(settings.index_db_path) as conn:
-        db.ensure_schema(conn)
+        db.ensure_schema_once(conn, settings.index_db_path)
         rows = conn.execute("SELECT id, path FROM files ORDER BY path").fetchall()
+        failed = db.symbol_backfill_failures(conn)
+        stamped = db.get_meta(conn, db.SYMBOL_MAP_VERSION_KEY) == (
+            catalog.SYMBOL_MAP_VERSION
+        )
         if not rows:
-            db.set_meta(conn, "symbol_map_version", catalog.SYMBOL_MAP_VERSION)
+            with conn:
+                db.set_meta(conn, db.SYMBOL_MAP_VERSION_KEY, catalog.SYMBOL_MAP_VERSION)
+                db.set_meta(conn, db.SYMBOL_MAP_FAILED_KEY, "")
             return 0
-        targets = [(int(row["id"]), str(row["path"])) for row in rows]
+        all_targets = [(int(row["id"]), str(row["path"])) for row in rows]
+    # A current stamp means only the files that failed last time need another go.
+    targets = (
+        [target for target in all_targets if target[1] in failed]
+        if stamped and failed
+        else all_targets
+    )
 
     updated = 0
-    for file_id, rel in targets:
-        path = settings.workspace_root / rel
-        try:
-            source = path.read_bytes().decode("utf-8", errors="replace")
-        except OSError:
-            logger.debug("symbol backfill skipped unreadable %s", rel)
-            continue
-        try:
-            symbols = parse.extract_symbols(path, source)
-        except Exception:
-            logger.warning("symbol backfill failed for %s", rel, exc_info=True)
-            continue
-        try:
-            with db.connect(settings.index_db_path) as conn, conn:
-                db.replace_file_symbols(conn, file_id, symbols)
-            updated += 1
-        except sqlite3.Error:
-            logger.warning("symbol backfill write failed for %s", rel, exc_info=True)
+    gone = 0
+    failures: set[str] = set()
+    # F-16: one reused connection for every per-file write (was: connect per file).
+    with db.connect(settings.index_db_path) as write_conn:
+        for file_id, rel in targets:
+            path = settings.workspace_root / rel
+            try:
+                source = path.read_bytes().decode("utf-8", errors="replace")
+            except OSError:
+                logger.debug("symbol backfill skipped unreadable %s", rel)
+                if path.exists():
+                    failures.add(rel)
+                else:
+                    gone += 1
+                continue
+            try:
+                symbols = parse.extract_symbols(path, source)
+            except Exception:
+                logger.warning("symbol backfill failed for %s", rel, exc_info=True)
+                failures.add(rel)
+                continue
+            try:
+                with write_conn:
+                    db.replace_file_symbols(write_conn, file_id, symbols)
+                updated += 1
+            except sqlite3.Error:
+                logger.warning(
+                    "symbol backfill write failed for %s", rel, exc_info=True
+                )
+                failures.add(rel)
 
+    # F-13/ISS-003: stamp once every retryable target was attempted. Residual
+    # failures live in their own row, so the next startup retries those alone
+    # instead of re-parsing a tree that a single bad file never lets stamp.
+    attempted = updated + len(failures) + gone
     with db.connect(settings.index_db_path) as conn, conn:
-        db.set_meta(conn, "symbol_map_version", catalog.SYMBOL_MAP_VERSION)
+        db.set_meta(conn, db.SYMBOL_MAP_FAILED_KEY, "\n".join(sorted(failures)))
+        if attempted == len(targets):
+            db.set_meta(conn, db.SYMBOL_MAP_VERSION_KEY, catalog.SYMBOL_MAP_VERSION)
+        else:
+            logger.warning(
+                "symbol backfill incomplete (%d/%d attempted, %d gone); "
+                "leaving symbol_map_version unstamped for retry",
+                attempted,
+                len(targets),
+                gone,
+            )
+    if failures:
+        logger.warning(
+            "symbol backfill could not re-parse %d file(s); retrying them next "
+            "startup: %s",
+            len(failures),
+            ", ".join(sorted(failures)[:5]),
+        )
     logger.info(
         "symbol backfill: re-parsed %d/%d file(s) for catalog %s",
         updated,
@@ -415,7 +528,7 @@ def sweep(settings: Settings, rules: IgnoreRules | None = None) -> SweepStats:
 
     reembed_pending(settings)
     with db.connect(settings.index_db_path) as conn:
-        db.ensure_schema(conn)
+        db.ensure_schema_once(conn, settings.index_db_path)
         stored = {
             str(row["path"]): (float(row["mtime"]), int(row["size"]))
             for row in conn.execute("SELECT path, mtime, size FROM files")
@@ -424,6 +537,10 @@ def sweep(settings: Settings, rules: IgnoreRules | None = None) -> SweepStats:
     checked = indexed = unchanged = filtered = errors = 0
     seen: set[str] = set()
     walk = WalkStats()
+    # T-3b circuit breaker: after the first embed failure in this pass,
+    # index lexically only — the endpoint is down for the rest of the pass
+    # too, and pending state drives recovery on the next sweep.
+    embed_broken = False
     for path in iter_workspace_files(settings, rules, walk):
         rel = relative_path(settings, path)
         if rel is None:
@@ -437,9 +554,15 @@ def sweep(settings: Settings, rules: IgnoreRules | None = None) -> SweepStats:
         if stored.get(rel) == (stat.st_mtime, stat.st_size):
             unchanged += 1
             continue
-        status = index_one_file(settings, path, rules).status
+        status = index_one_file(settings, path, rules, skip_embed=embed_broken).status
         if status == "indexed":
             indexed += 1
+            if not embed_broken and embed.LAST_OK is False:
+                embed_broken = True
+                logger.warning(
+                    "embedding endpoint failing; indexing lexically for the "
+                    "rest of this sweep (pending chunks retry next sweep)"
+                )
         elif status == "skipped_unchanged":
             unchanged += 1
         elif status == "skipped_filtered":

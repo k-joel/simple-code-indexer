@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-ExtractFn = Callable[[Any, str], list[Any]]
+ExtractFn = Callable[[Any, bytes], list[Any]]
 
 
 @dataclass(frozen=True, slots=True)

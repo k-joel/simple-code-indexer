@@ -5,33 +5,26 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from conftest import make_settings
 from simple_code_indexer import db, indexer, runtime, vector_store, watcher
-from simple_code_indexer.config import IGNORE_DIRS, Settings
+from simple_code_indexer.config import Settings
 from simple_code_indexer.errors import WorkspaceBusy
-from simple_code_indexer.registry import get_registry
 from simple_code_indexer.workspace_lock import WorkspaceLock
 
 
 def _settings(workspace: Path) -> Settings:
-    registry = get_registry()
-    return Settings(
-        workspace_root=workspace,
-        index_db_path=workspace / ".simple-ci" / "index.db",
-        qdrant_url="http://localhost:6333",
-        qdrant_collection="code_index_test",
+    return make_settings(
+        workspace,
         embed_base_url="http://127.0.0.1:9",
-        embed_model="test-model",
-        embed_dim=8,
         embed_timeout_s=1.0,
         sweep_seconds=0.0,
         debounce_ms=100,
-        allowed_exts=registry.extension_allowlist(),
-        allowed_filenames=registry.filename_allowlist(),
-        ignore_dirs=IGNORE_DIRS,
         vector_store="faiss",
         heartbeat_s=0.2,
     )
@@ -110,6 +103,84 @@ def test_stop_flushes_before_releasing_the_lease(
     writer.stop()
 
     assert seen == [False], "flush must run while index.db.lock is still held"
+
+
+def test_stop_holds_lease_while_writer_outlives_drain_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-06: join timeout must never flush+release under a live writer."""
+    settings = _settings(tmp_path)
+    release_writer = threading.Event()
+
+    def blocking_writer(settings: Settings, queue, stop_event) -> None:
+        release_writer.wait(timeout=10.0)
+
+    monkeypatch.setattr(indexer, "writer_loop", blocking_writer)
+    monkeypatch.setattr(runtime, "DRAIN_TIMEOUT_S", 0.2)
+
+    writer = _start(settings)
+    held_at_release: list[bool] = []
+
+    def releaser() -> None:
+        # Runs while stop() is still joining past the drain timeout: the
+        # lease must still be held at this point (F-06).
+        held_at_release.append(writer._lease._held)
+        release_writer.set()
+
+    threading.Timer(1.0, releaser).start()
+    writer.stop()  # same thread that started the runtime (filelock affinity)
+    assert held_at_release == [True]
+    other = WorkspaceLock(settings.index_db_path)
+    assert other.acquire() is True
+    other.release()
+
+
+def test_periodic_sweep_does_not_queue_behind_a_running_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F-14: no completed sweep since last request => no new request."""
+    settings = replace(_settings(tmp_path), sweep_seconds=0.05)
+    monkeypatch.setattr(indexer, "next_sweep_delay", lambda b, d, idle: 0.05)
+    work_queue: indexer.WorkQueue = indexer.new_work_queue()
+    stop_event = threading.Event()
+    timer = threading.Thread(
+        target=runtime._periodic_sweep,
+        args=(settings, work_queue, stop_event),
+        daemon=True,
+    )
+    timer.start()
+    try:
+        time.sleep(0.35)
+        queued = work_queue.qsize()
+        assert queued <= 1, f"redundant sweeps queued behind a running one: {queued}"
+    finally:
+        stop_event.set()
+        timer.join(timeout=2.0)
+
+
+def test_periodic_sweep_queues_when_startup_sweep_completed_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ISS-004: generation captured before the startup sweep was queued, so its
+    completion (generation + 1) still counts and the first tick queues a sweep."""
+    settings = replace(_settings(tmp_path), sweep_seconds=0.05)
+    monkeypatch.setattr(indexer, "next_sweep_delay", lambda b, d, idle: 0.05)
+    generation = indexer.SWEEP_GENERATION
+    monkeypatch.setattr(indexer, "SWEEP_GENERATION", generation + 1)
+    work_queue: indexer.WorkQueue = indexer.new_work_queue()
+    stop_event = threading.Event()
+    timer = threading.Thread(
+        target=runtime._periodic_sweep,
+        args=(settings, work_queue, stop_event, generation),
+        daemon=True,
+    )
+    timer.start()
+    try:
+        time.sleep(0.35)
+        assert work_queue.qsize() == 1
+    finally:
+        stop_event.set()
+        timer.join(timeout=2.0)
 
 
 def test_stop_order_is_logged_for_the_parent_watch_test(

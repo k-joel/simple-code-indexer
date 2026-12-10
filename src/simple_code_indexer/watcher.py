@@ -38,6 +38,7 @@ from simple_code_indexer.indexer import (
 logger = logging.getLogger(__name__)
 
 _OBSERVER: BaseObserver | None = None
+_HANDLER: FileSystemEventHandler | None = None
 _READY = threading.Event()
 
 
@@ -46,25 +47,41 @@ def build_handler(settings: Settings, work_queue: WorkQueue) -> FileSystemEventH
     logger.debug("watcher: debounce %.0f ms", settings.debounce_ms)
     rules = IgnoreRules(settings.workspace_root)
 
+    _log_cache: dict[str, Path] = {}
+
+    def _resolved_log_file() -> Path | None:
+        log_file = logging_setup.active_log_file()
+        if log_file is None:
+            return None
+        key = str(log_file)
+        cached = _log_cache.get(key)
+        if cached is None:
+            try:
+                cached = log_file.resolve()
+            except OSError:
+                return None
+            _log_cache[key] = cached
+        return cached
+
     def is_log_file(path: Path) -> bool:
         """The active log file and its rotation siblings (never log those)."""
-        log_file = logging_setup.active_log_file()
+        log_file = _resolved_log_file()
         if log_file is None:
             return False
         try:
-            log_file = log_file.resolve()
-            path = path.resolve()
+            resolved = path.resolve()
         except OSError:
             return False
-        if path.parent != log_file.parent:
+        if resolved.parent != log_file.parent:
             return False
-        name = os.path.normcase(path.name)
+        name = os.path.normcase(resolved.name)
         target = os.path.normcase(log_file.name)
         return name == target or name.startswith(target + ".")
 
-    def excluded(path: str, *, is_dir: bool = False) -> bool:
-        """Silent drop: outside the workspace, ignored dirs, log file, .gitignore.
+    def _classify(path: str, *, is_dir: bool = False) -> str | None:
+        """The one rel-path/rule decision per event (F-16); None = excluded.
 
+        Silent drop: outside the workspace, ignored dirs, log file, .gitignore.
         This runs before any event logging. Logging a path inside the workspace
         writes to the active log file (`embed.log`, `writer.log`, or `reader.log`),
         which is itself watched, so logging first would schedule another event
@@ -73,12 +90,17 @@ def build_handler(settings: Settings, work_queue: WorkQueue) -> FileSystemEventH
         p = Path(path)
         rel = relative_path(settings, p)
         if rel is None:
-            return True
+            return None
         if any(part in settings.ignore_dirs for part in rel.split("/")):
-            return True
+            return None
         if is_log_file(p):
-            return True
-        return rules.is_ignored(rel, is_dir=is_dir)
+            return None
+        if rules.is_ignored(rel, is_dir=is_dir):
+            return None
+        return rel
+
+    def excluded(path: str, *, is_dir: bool = False) -> bool:
+        return _classify(path, is_dir=is_dir) is None
 
     def workspace_relative(path: str) -> str | None:
         rel = relative_path(settings, Path(path))
@@ -90,12 +112,17 @@ def build_handler(settings: Settings, work_queue: WorkQueue) -> FileSystemEventH
             return None
         return rel
 
-    def interesting(path: str) -> bool:
+    def interesting(
+        path: str, rel: str | None = None, *, prechecked: bool = False
+    ) -> bool:
         p = Path(path)
         if not is_allowed(settings, p) or is_temp_name(p.name):
             logger.debug("watcher: ignoring %s (not allowlisted)", path)
             return False
-        rel = workspace_relative(path)
+        if prechecked:
+            return True
+        if rel is None:
+            rel = workspace_relative(path)
         if rel is None:
             return False
         if rules.is_ignored(rel):
@@ -119,6 +146,7 @@ def build_handler(settings: Settings, work_queue: WorkQueue) -> FileSystemEventH
         rel = workspace_relative(path)
         if rel is None:
             return False
+        rules.invalidate()
         try:
             work_queue.put_nowait(SWEEP_REQUEST)
         except queue.Full:
@@ -128,33 +156,79 @@ def build_handler(settings: Settings, work_queue: WorkQueue) -> FileSystemEventH
             logger.debug("watcher: %s changed; queued a sweep", rel)
         return True
 
+    def queue_sweep(reason: str) -> None:
+        """Queue a reconciliation sweep (directory move/delete, F-05)."""
+        try:
+            work_queue.put_nowait(SWEEP_REQUEST)
+        except queue.Full:
+            logger.warning("work queue full, dropping sweep for %s", reason)
+        else:
+            indexer.note_watcher_event()
+            logger.debug("watcher: %s; queued a sweep", reason)
+
     class Handler(FileSystemEventHandler):
-        # Timers are touched from the observer thread and Timer threads;
-        # worst case of a missed cancel is one idempotent extra index.
+        # One scheduler thread + deadline dict (F-04): a Timer per path is a
+        # thread per path. Touched from the observer thread and the scheduler
+        # thread; worst case of a missed deadline is one idempotent extra
+        # index. The thread starts lazily on first schedule so handlers built
+        # in tests that never schedule cost nothing.
         def __init__(self) -> None:
             super().__init__()
-            self._timers: dict[str, threading.Timer] = {}
+            self._pending: dict[str, float] = {}
+            self._cond = threading.Condition()
+            self._stopped = threading.Event()
+            self._thread: threading.Thread | None = None
 
-        def _schedule_index(self, path: str) -> None:
-            if not interesting(path):
+        def _ensure_thread(self) -> None:
+            if self._thread is None and not self._stopped.is_set():
+                self._thread = threading.Thread(
+                    target=self._run_scheduler,
+                    name="watcher-scheduler",
+                    daemon=True,
+                )
+                self._thread.start()
+
+        def _run_scheduler(self) -> None:
+            while not self._stopped.is_set():
+                with self._cond:
+                    while not self._pending and not self._stopped.is_set():
+                        self._cond.wait(timeout=0.5)
+                    if self._stopped.is_set():
+                        return
+                    now = time.monotonic()
+                    due = [p for p, d in self._pending.items() if d <= now]
+                    if not due:
+                        wait_s = max(0.0, min(self._pending.values()) - now)
+                        self._cond.wait(timeout=wait_s)
+                        continue
+                    for path in due:
+                        self._pending.pop(path, None)
+                for path in due:
+                    self._fire(path)
+
+        def close(self) -> None:
+            """Stop the scheduler thread; pending paths are dropped."""
+            self._stopped.set()
+            with self._cond:
+                self._cond.notify_all()
+
+        def _schedule_index(self, path: str, rel: str | None = None) -> None:
+            if not interesting(path, rel, prechecked=rel is not None):
                 return
-            previous = self._timers.pop(path, None)
-            if previous is not None:
-                previous.cancel()
-            timer = threading.Timer(debounce_s, self._fire, args=(path,))
-            timer.daemon = True
-            self._timers[path] = timer
-            timer.start()
+            with self._cond:
+                self._ensure_thread()
+                self._pending[path] = time.monotonic() + debounce_s
+                self._cond.notify_all()
             logger.debug("watcher: debounced %s", path)
 
         def _fire(self, path: str) -> None:
-            self._timers.pop(path, None)
             enqueue(WorkItem(Path(path)))
             logger.debug("watcher: index queued for %s", path)
 
         def on_created(self, event: FileSystemEvent) -> None:
             path = str(event.src_path)
-            if excluded(path, is_dir=event.is_directory):
+            rel = _classify(path, is_dir=event.is_directory)
+            if rel is None:
                 return
             if event.is_directory:
                 # The recursive root watch already covers the new subtree.
@@ -162,47 +236,53 @@ def build_handler(settings: Settings, work_queue: WorkQueue) -> FileSystemEventH
                 return
             logger.debug("watcher: file created %s", path)
             if not gitignore_changed(path):
-                self._schedule_index(path)
+                self._schedule_index(path, rel)
 
         def on_modified(self, event: FileSystemEvent) -> None:
             path = str(event.src_path)
-            if excluded(path, is_dir=event.is_directory):
+            rel = _classify(path, is_dir=event.is_directory)
+            if rel is None:
                 return
             if not event.is_directory:
                 logger.debug("watcher: file modified %s", path)
                 if not gitignore_changed(path):
-                    self._schedule_index(path)
+                    self._schedule_index(path, rel)
 
         def on_moved(self, event: FileSystemEvent) -> None:
             src = str(event.src_path)
             dest = str(event.dest_path)
-            src_excluded = excluded(src, is_dir=event.is_directory)
-            dest_excluded = excluded(dest, is_dir=event.is_directory)
+            src_rel = _classify(src, is_dir=event.is_directory)
+            dest_rel = _classify(dest, is_dir=event.is_directory)
+            src_excluded = src_rel is None
+            dest_excluded = dest_rel is None
             if src_excluded and dest_excluded:
                 return
             if event.is_directory:
                 logger.debug("watcher: directory moved %s -> %s", src, dest)
+                queue_sweep(f"directory moved {src} -> {dest}")
                 return
             logger.debug("watcher: file moved %s -> %s", src, dest)
             if not src_excluded and gitignore_changed(src):
                 return
             if not dest_excluded and gitignore_changed(dest):
                 return
-            if not src_excluded and interesting(src):
+            if not src_excluded and interesting(src, src_rel, prechecked=True):
                 enqueue(WorkItem(Path(src), deleted=True))
             if not dest_excluded:
-                self._schedule_index(dest)
+                self._schedule_index(dest, dest_rel)
 
         def on_deleted(self, event: FileSystemEvent) -> None:
             path = str(event.src_path)
-            if excluded(path, is_dir=event.is_directory):
+            rel = _classify(path, is_dir=event.is_directory)
+            if rel is None:
                 return
             if event.is_directory:
                 logger.debug("watcher: directory deleted %s", path)
+                queue_sweep(f"directory deleted {path}")
                 return
             if gitignore_changed(path):
                 return
-            if interesting(path):
+            if interesting(path, rel, prechecked=True):
                 logger.debug("watcher: file deleted %s", path)
                 enqueue(WorkItem(Path(path), deleted=True))
 
@@ -212,10 +292,11 @@ def build_handler(settings: Settings, work_queue: WorkQueue) -> FileSystemEventH
 def start_watcher(settings: Settings, work_queue: WorkQueue) -> BaseObserver:
     """Start a single recursive root watch on a daemon thread; returns without
     blocking serve."""
-    global _OBSERVER
+    global _OBSERVER, _HANDLER
 
     observer = Observer()
     handler = build_handler(settings, work_queue)
+    _HANDLER = handler
 
     def _start() -> None:
         started = time.perf_counter()
@@ -246,8 +327,15 @@ def wait_until_ready(timeout: float) -> bool:
 
 def stop_watcher(observer: BaseObserver | None = None, timeout: float = 5.0) -> None:
     """Stop the recursive watch and join its emitter thread; never raises."""
-    global _OBSERVER
+    global _OBSERVER, _HANDLER
 
+    close = getattr(_HANDLER, "close", None)
+    if close is not None:
+        try:
+            close()
+        except Exception:
+            logger.warning("watcher scheduler did not stop cleanly", exc_info=True)
+    _HANDLER = None
     target = observer if observer is not None else _OBSERVER
     if target is not None:
         try:

@@ -36,7 +36,7 @@ VERSION = "2026-11-17"
 #: Bump when the symbol maps change in a way that requires re-parsing indexed
 #: files. Unlike :data:`VERSION` this never drops rows, so it cannot force a
 #: re-embed: the writer runs a symbols-only backfill (`indexer.backfill_symbols`).
-SYMBOL_MAP_VERSION = "2026-11-22b"
+SYMBOL_MAP_VERSION = "2026-12-10"
 
 #: Grammars that must never be indexed: serialization, documentation, and
 #: VCS/tool configuration. See docs/DECISIONS.md for the rationale.

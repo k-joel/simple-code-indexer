@@ -73,12 +73,21 @@ def test_relative_targets_deduplicate(tmp_path: Path) -> None:
     assert patterns == [".mcp.json", ".simple-ci/"]
 
 
-def test_a_directory_without_git_is_not_a_workspace(tmp_path: Path) -> None:
-    assert not gitignore.is_git_workspace(tmp_path)
+def test_a_directory_without_git_is_not_a_workspace() -> None:
+    """Premise built outside the repo: tmp_path may sit under a `.git` ancestor
+    (in-repo --basetemp), which would make "no git" false by construction."""
+    import shutil
+    import tempfile
 
-    (tmp_path / ".git").mkdir()
+    base = Path(tempfile.mkdtemp(prefix="no-git-workspace-"))
+    try:
+        assert not gitignore.is_git_workspace(base)
 
-    assert gitignore.is_git_workspace(tmp_path)
+        (base / ".git").mkdir()
+
+        assert gitignore.is_git_workspace(base)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
 
 
 def test_a_repository_above_the_workspace_counts(tmp_path: Path) -> None:

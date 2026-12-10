@@ -9,10 +9,6 @@ class EmbedError(IndexerError):
     """Embedding endpoint failure or dimension mismatch."""
 
 
-class ParseError(IndexerError):
-    """Source could not be decoded or parsed."""
-
-
 class VectorStoreUnavailable(IndexerError):
     """The configured vector store is unreachable, broken or misconfigured."""
 

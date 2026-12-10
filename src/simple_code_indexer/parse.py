@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -129,6 +130,12 @@ _REGEX_SYMBOLS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 _parsers: dict[str, Any] = {}
 
+#: Grammar -> monotonic retry-after for a negatively cached load failure
+#: (F-17): without this every file in the language re-pays a failed
+#: `get_parser` (potentially a network timeout) before the regex fallback.
+_parser_failures: dict[str, float] = {}
+_GRAMMAR_RETRY_S = 60.0
+
 # Chunk shape is a retrieval-quality knob, not only a token budget. The
 # configured model (EmbeddingGemma 2) mean-pools each input, so a focused
 # 30-line window scores far above an 80-line block that mixes unrelated
@@ -193,19 +200,32 @@ def chunk_source(
 
 
 def _parser(lang: str) -> Any:
-    """Lazy parser load: keeps server startup fast."""
-    if lang not in _parsers:
-        logger.debug("loading tree-sitter grammar %s", lang)
-        from tree_sitter_language_pack import Error, get_parser
+    """Lazy parser load: keeps server startup fast (negatively cached, F-17)."""
+    if lang in _parsers:
+        return _parsers[lang]
+    retry_at = _parser_failures.get(lang)
+    if retry_at is not None and time.monotonic() < retry_at:
+        raise RuntimeError(
+            f"tree-sitter grammar {lang!r} failed to load recently; "
+            "retrying after the backoff window"
+        )
+    logger.debug("loading tree-sitter grammar %s", lang)
+    from tree_sitter_language_pack import Error, get_parser
 
+    try:
         try:
-            _parsers[lang] = get_parser(lang)
+            parser = get_parser(lang)
         except Error:
             # A cold cache downloads the manifest and a platform bundle, so a
             # transient non-JSON response surfaces as a pack Error (ISS-033).
             logger.debug("retrying tree-sitter grammar %r", lang, exc_info=True)
-            _parsers[lang] = get_parser(lang)
-    return _parsers[lang]
+            parser = get_parser(lang)
+    except Exception:
+        _parser_failures[lang] = time.monotonic() + _GRAMMAR_RETRY_S
+        raise
+    _parsers[lang] = parser
+    _parser_failures.pop(lang, None)
+    return parser
 
 
 def extract_symbols(path: Path, source: str) -> list[Symbol]:
@@ -216,19 +236,30 @@ def extract_symbols(path: Path, source: str) -> list[Symbol]:
         return _regex_symbols(source)
     try:
         parser = _parser(spec.grammar)
+        # F-03: encode once per file; extractors slice bytes by node offsets.
+        source_bytes = source.encode("utf-8")
+        tree = parser.parse(source_bytes)
+        # F-17: parse + extraction share the load's fail-soft boundary — a
+        # poison file (e.g. RecursionError in a specialized extractor) gets
+        # regex symbols instead of escaping the index write entirely.
+        return _extract_from_tree_bytes(spec, tree.root_node, source_bytes)
     except Exception as exc:  # noqa: BLE001 - symbol extraction must never fail an index write
         logger.warning(
-            "tree-sitter grammar %r unavailable for %s (%s); using regex symbols",
-            spec.grammar,
+            "tree-sitter extraction failed for %s (%s); using regex symbols",
             path.name,
             exc,
         )
         return _regex_symbols(source)
-    tree = parser.parse(source.encode("utf-8"))
-    return extract_from_tree(spec, tree.root_node, source)
 
 
 def extract_from_tree(spec: LanguageSpec, root: Any, source: str) -> list[Symbol]:
+    """Str-source wrapper kept for callers/tests; the hot path is bytes."""
+    return _extract_from_tree_bytes(spec, root, source.encode("utf-8"))
+
+
+def _extract_from_tree_bytes(
+    spec: LanguageSpec, root: Any, source: bytes
+) -> list[Symbol]:
     """Symbols from the host grammar, plus any embedded regions worth indexing.
 
     The pack's `process()` re-parses the source in Rust, so it is consulted only
@@ -253,7 +284,7 @@ def extract_from_tree(spec: LanguageSpec, root: Any, source: str) -> list[Symbol
     return symbols
 
 
-def _extract_local(spec: LanguageSpec, root: Any, source: str) -> list[Symbol]:
+def _extract_local(spec: LanguageSpec, root: Any, source: bytes) -> list[Symbol]:
     """One grammar's own symbol extraction, with no injection pass.
 
     Injected fragments are extracted through here, so a host's injections are
@@ -266,7 +297,8 @@ def _extract_local(spec: LanguageSpec, root: Any, source: str) -> list[Symbol]:
     )
     if symbols or spec.symbol_nodes or not _symbol_fallback_enabled():
         return symbols
-    return _process_symbols(spec.grammar, source) or symbols
+    # The pack's process() takes text; this fallback is rare (empty maps).
+    return _process_symbols(spec.grammar, source.decode("utf-8")) or symbols
 
 
 #: Injection target languages whose embedded regions are indexed. Curated to the
@@ -327,7 +359,7 @@ def _injections_query(grammar: str) -> Any | None:
     return _injection_queries[grammar]
 
 
-def _injected_symbols(spec: LanguageSpec, root: Any, source: str) -> list[Symbol]:
+def _injected_symbols(spec: LanguageSpec, root: Any, source: bytes) -> list[Symbol]:
     """Symbols from the regions this grammar's injections query marks as code.
 
     The query states the embedded language either as a `#set! injection.language`
@@ -385,7 +417,7 @@ def _injected_symbols(spec: LanguageSpec, root: Any, source: str) -> list[Symbol
     return symbols
 
 
-def _upgrade_by_lang_attribute(target: str, node: Any, source: str) -> str:
+def _upgrade_by_lang_attribute(target: str, node: Any, source: bytes) -> str:
     """`javascript` -> `typescript` when the enclosing script tag says `lang="ts"`.
 
     Vue's injections query hard-codes `javascript` for every `<script>`, and so
@@ -416,7 +448,7 @@ def _ancestors(node: Any) -> list[Any]:
     return chain
 
 
-def _attribute_value(tag: Any, source: str, name: str) -> str:
+def _attribute_value(tag: Any, source: bytes, name: str) -> str:
     """The unquoted value of `name=…` on a start tag, or "" when absent.
 
     The value nests differently per quoting style: a quoted value is a
@@ -466,7 +498,9 @@ def _injection_regions(
     return regions
 
 
-def _region_symbols(target: str, node: Any, source: str, registry: Any) -> list[Symbol]:
+def _region_symbols(
+    target: str, node: Any, source: bytes, registry: Any
+) -> list[Symbol]:
     """Symbols declared inside one injected region, on the host file's lines."""
     grammar = _INJECTION_GRAMMARS.get(target, target)
     target_spec = registry.spec(grammar)
@@ -475,7 +509,8 @@ def _region_symbols(target: str, node: Any, source: str, registry: Any) -> list[
     fragment = _INJECTION_PREFIXES.get(target, "") + text(node, source)
     if not fragment.strip():
         return []
-    tree = _parser(grammar).parse(fragment.encode("utf-8"))
+    fragment_bytes = fragment.encode("utf-8")
+    tree = _parser(grammar).parse(fragment_bytes)
     offset = node.start_point[0]
     return [
         replace(
@@ -485,7 +520,7 @@ def _region_symbols(target: str, node: Any, source: str, registry: Any) -> list[
                 symbol.line_end + offset if symbol.line_end is not None else None
             ),
         )
-        for symbol in _extract_local(target_spec, tree.root_node, fragment)
+        for symbol in _extract_local(target_spec, tree.root_node, fragment_bytes)
     ]
 
 
@@ -565,7 +600,7 @@ def _pack_kind(kind: Any) -> str:
     return value.replace(" ", "_").lower()
 
 
-def _symbol_name(node: Any, source: str) -> str | None:
+def _symbol_name(node: Any, source: bytes) -> str | None:
     """Resolve a declaration node's name across grammar conventions.
 
     Grammars disagree so thoroughly that no single rule works: most name a node
@@ -600,7 +635,7 @@ def _symbol_name(node: Any, source: str) -> str | None:
     return found
 
 
-def _descend_for_name(node: Any, source: str, depth: int) -> str | None:
+def _descend_for_name(node: Any, source: bytes, depth: int) -> str | None:
     """Breadth-first search for an identifier, avoiding bodies and types."""
     if depth <= 0:
         return None
@@ -635,7 +670,7 @@ def _descend_for_name(node: Any, source: str, depth: int) -> str | None:
 
 
 def _extract_generic(
-    root: Any, source: str, symbol_nodes: dict[str, str]
+    root: Any, source: bytes, symbol_nodes: dict[str, str]
 ) -> list[Symbol]:
     """Map node types to symbols; `<kind>@<field>` require that field to exist.
 

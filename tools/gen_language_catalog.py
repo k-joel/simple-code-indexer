@@ -37,7 +37,7 @@ CATALOG_VERSION = "2026-11-17"
 #: Bumped by hand when symbol maps change, so already-indexed files are re-parsed
 #: for symbols. Kept separate from :data:`CATALOG_VERSION`: a reconcile drops
 #: rows and re-embeds, whereas the symbol backfill only rewrites `symbols`.
-SYMBOL_MAP_VERSION = "2026-11-22b"
+SYMBOL_MAP_VERSION = "2026-12-10"
 
 # ---------------------------------------------------------------------------
 # Hand-maintained data
@@ -865,12 +865,10 @@ _DECLARATION_HEADS: tuple[str, ...] = (
     "const_declaration",
     "const_definition",
     "const_item",
-    "function_item",
     "struct_item",
     "enum_item",
     "trait_item",
     "type_item",
-    "const_item",
     "mod_item",
     "feature_statement",
     "scenario_statement",
@@ -1005,8 +1003,8 @@ def _validate_nodes(name: str, mapping: dict[str, str]) -> None:
 _ROW = re.compile(
     r"^\|\s*(?P<name>[^|]+?)\s*\|\s*(?P<exts>[^|]*?)\s*\|\s*(?P<repo>[^|]*?)\s*\|",
 )
-_HTML_ROW = re.compile(r"<tr>(.*?)</tr>", re.DOTALL)
-_HTML_CELL = re.compile(r"<td>(.*?)</td>", re.DOTALL)
+_HTML_ROW = re.compile(r"<tr[^>]*>(.*?)</tr>", re.DOTALL)
+_HTML_CELL = re.compile(r"<td[^>]*>(.*?)</td>", re.DOTALL)
 _HTML_CODE = re.compile(r"<code[^>]*>(.*?)</code>", re.DOTALL)
 _TAG = re.compile(r"<[^>]+>")
 
@@ -1135,6 +1133,11 @@ def render(
     data_formats = "\n".join(f'    "{name}",' for name in sorted(set(DATA_FORMATS)))
     gaps_block = "\n".join(f'    "{name}",' for name in gaps)
     prefetch = "\n".join(f'    "{name}",' for name in PREFETCH)
+    # Derived from EXTRACTORS (F-21): a new extractor can never render a
+    # catalog that NameErrors on a missing import.
+    extractor_imports = "\n".join(
+        f"    {name}," for name in sorted(set(EXTRACTORS.values()))
+    )
     blocks: list[str] = []
     for entry in entries:
         extensions = (
@@ -1180,16 +1183,7 @@ they still get the generic node map and the pack's ``process()`` fallback.
 from __future__ import annotations
 
 from simple_code_indexer.languages.extractors import (
-    extract_c_family,
-    extract_cmake,
-    extract_elixir,
-    extract_hcl,
-    extract_jinja,
-    extract_make,
-    extract_python,
-    extract_r_assignment,
-    extract_sexpr_definitions,
-    extract_twig,
+{extractor_imports}
 )
 from simple_code_indexer.languages.spec import LanguageSpec
 
@@ -1343,6 +1337,28 @@ def report(
     print(f"\ngaps ({len(gaps)}): {' '.join(gaps)}")
 
 
+def _validate_curated_keys(entries: list[_Entry]) -> None:
+    """Fail generation when curated tables name languages the table dropped.
+
+    Previously these only surfaced under `--report` (or never), so a stale
+    PREFETCH/SYMBOL_NODES/EXTRACTORS key shipped silently (F-21).
+    """
+    names = {entry.name for entry in entries}
+    stale: dict[str, list[str]] = {}
+    for label, keys in (
+        ("PREFETCH", PREFETCH),
+        ("SYMBOL_NODES", SYMBOL_NODES),
+        ("EXTRACTORS", EXTRACTORS),
+        ("INJECTION_HOSTS", INJECTION_HOSTS),
+    ):
+        missing = sorted(set(keys) - names)
+        if missing:
+            stale[label] = missing
+    if stale:
+        details = "; ".join(f"{label}: {keys}" for label, keys in sorted(stale.items()))
+        raise SystemExit(f"curated tables name unknown languages ({details})")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--table", type=Path, help="saved copy of the docs page")
@@ -1373,6 +1389,7 @@ def main(argv: list[str] | None = None) -> int:
             f"parsed only {len(rows)} language rows; table layout changed?"
         )
     entries = build_entries(rows)
+    _validate_curated_keys(entries)
     # Strict on a real generation or check: a node type the grammar does not
     # have means the pack renamed something and the map is silently dead.
     maps = build_maps(entries, strict=True)

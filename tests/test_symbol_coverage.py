@@ -6,27 +6,23 @@ from pathlib import Path
 
 import pytest
 
+from conftest import make_settings
 from simple_code_indexer import db, server
-from simple_code_indexer.config import IGNORE_DIRS, Settings
+from simple_code_indexer.config import Settings
 from simple_code_indexer.languages.spec import LanguageSpec
 from simple_code_indexer.models import FileRecord, Symbol
 from simple_code_indexer.parse import _parser, extract_from_tree, extract_symbols
 
 
 def _settings(tmp_path: Path) -> Settings:
-    return Settings(
-        workspace_root=tmp_path,
-        index_db_path=tmp_path / ".simple-ci" / "index.db",
-        qdrant_url="http://localhost:6333",
+    return make_settings(
+        tmp_path,
         qdrant_collection="c",
-        embed_base_url="http://localhost:1",
         embed_model="m",
-        embed_dim=8,
         embed_timeout_s=1.0,
         sweep_seconds=0.0,
         debounce_ms=10,
         allowed_exts=frozenset({".py", ".zig"}),
-        ignore_dirs=IGNORE_DIRS,
         allowed_filenames=frozenset(),
     )
 
@@ -102,6 +98,80 @@ def test_a_found_symbol_is_unaffected_by_coverage(tmp_path: Path) -> None:
 
     assert payload["line"] == 1
     assert "coverage" not in payload
+
+
+def test_symbol_lookup_shape_is_stable_across_hit_counts(tmp_path: Path) -> None:
+    """F-24: found/matches exist on 0, 1, and many hits alike."""
+    settings = _settings(tmp_path)
+    _seed(settings, ["python"], with_symbols=True)
+    with db.connect(settings.index_db_path) as conn, conn:
+        other_id = db.upsert_file(
+            conn,
+            FileRecord(
+                path="src/g.py", language="python", size=1, sha256="hx", mtime=1.0
+            ),
+        )
+        db.replace_file_symbols(
+            conn, other_id, [Symbol(name="only_python", kind="function", line=2)]
+        )
+
+    zero = server._symbol_lookup(settings, {"symbol": "absent"})
+    one = server._symbol_lookup(
+        settings, {"symbol": "only_pytho"}
+    )  # prefix, 2 hits below
+    many = server._symbol_lookup(settings, {"symbol": "only_python"})
+
+    for payload in (zero, one, many):
+        assert {"symbol", "found", "matches", "truncated"} <= payload.keys()
+    assert zero["found"] is False and zero["matches"] == []
+    assert many["found"] is True and len(many["matches"]) == 2
+    assert server._result_summary("symbol_lookup", many) == "2 match(es)"
+
+
+def test_a_single_prefix_hit_reports_the_resolved_name(tmp_path: Path) -> None:
+    """ISS-006: `symbol` is what the lookup found, not what the caller typed."""
+    settings = _settings(tmp_path)
+    with db.connect(settings.index_db_path) as conn, conn:
+        db.ensure_schema(conn)
+        file_id = db.upsert_file(
+            conn,
+            FileRecord(
+                path="src/one.py", language="python", size=1, sha256="h1", mtime=1.0
+            ),
+        )
+        db.replace_file_symbols(
+            conn, file_id, [Symbol(name="only_python", kind="function", line=7)]
+        )
+
+    payload = server._symbol_lookup(settings, {"symbol": "only_pytho"})
+
+    assert payload["found"] is True
+    assert payload["symbol"] == "only_python"
+    assert payload["matches"][0]["symbol"] == "only_python"
+    assert server._result_summary("symbol_lookup", payload) == "1 match(es)"
+
+
+def test_symbol_lookup_prefix_fallback_is_capped(tmp_path: Path) -> None:
+    """F-24: db caps at limit+1 rows so callers can detect truncation."""
+    settings = _settings(tmp_path)
+    with db.connect(settings.index_db_path) as conn, conn:
+        db.ensure_schema(conn)
+        file_id = db.upsert_file(
+            conn,
+            FileRecord(
+                path="src/many.py", language="python", size=1, sha256="hm", mtime=1.0
+            ),
+        )
+        db.replace_file_symbols(
+            conn,
+            file_id,
+            [Symbol(name=f"pref{i}", kind="function", line=i + 1) for i in range(150)],
+        )
+        with conn:
+            pass
+    with db.connect(settings.index_db_path) as conn:
+        rows = db.symbol_lookup(conn, "pref", limit=100)
+    assert len(rows) == 101
 
 
 def test_fallback_can_be_disabled(monkeypatch: pytest.MonkeyPatch) -> None:

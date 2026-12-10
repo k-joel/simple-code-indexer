@@ -43,7 +43,7 @@ _CPP_SYMBOL_NODES: dict[str, str] = {
 }
 
 
-def extract_python(root: Any, source: str) -> list[Symbol]:
+def extract_python(root: Any, source: bytes) -> list[Symbol]:
     """Python functions and classes, signature trimmed at the body colon."""
     symbols: list[Symbol] = []
     for node in walk(root):
@@ -55,7 +55,7 @@ def extract_python(root: Any, source: str) -> list[Symbol]:
             continue
         body = node.child_by_field_name("body")
         end = body.start_byte if body is not None else node.end_byte
-        raw = source.encode("utf-8")[node.start_byte : end].decode("utf-8").rstrip()
+        raw = source[node.start_byte : end].decode("utf-8").rstrip()
         symbols.append(
             Symbol(
                 name=text(name_node, source),
@@ -68,7 +68,7 @@ def extract_python(root: Any, source: str) -> list[Symbol]:
     return symbols
 
 
-def extract_make(root: Any, source: str) -> list[Symbol]:
+def extract_make(root: Any, source: bytes) -> list[Symbol]:
     """Make targets; the generic walker finds nothing (no `name` field).
 
     `targets` is a named child of `rule`, not a tree-sitter field, so it has to be
@@ -99,7 +99,7 @@ def extract_make(root: Any, source: str) -> list[Symbol]:
     return symbols
 
 
-def _function_name(node: Any, source: str) -> str | None:
+def _function_name(node: Any, source: bytes) -> str | None:
     """Descend the declarator chain until a named identifier node."""
     current = node.child_by_field_name("declarator")
     if current is None:
@@ -119,16 +119,21 @@ def _function_name(node: Any, source: str) -> str | None:
 
 
 def _contains_function_declarator(node: Any) -> Any | None:
-    for child in node.children:
+    """First `function_declarator` in the subtree, iteratively (F-17).
+
+    A declarator nested thousands deep must not blow the stack the way
+    the old recursion did (`tsutil.walk` is iterative for the same reason).
+    """
+    stack = list(reversed(node.children))
+    while stack:
+        child = stack.pop()
         if child.type == "function_declarator":
             return child
-        found = _contains_function_declarator(child)
-        if found is not None:
-            return found
+        stack.extend(reversed(child.children))
     return None
 
 
-def extract_c_family(root: Any, source: str) -> list[Symbol]:
+def extract_c_family(root: Any, source: bytes) -> list[Symbol]:
     """C/C++ declarations resolved through the declarator chain."""
     symbols: list[Symbol] = []
     for node in walk(root):
@@ -189,7 +194,7 @@ _HCL_BLOCK_KINDS: dict[str, str] = {
 }
 
 
-def extract_hcl(root: Any, source: str) -> list[Symbol]:
+def extract_hcl(root: Any, source: bytes) -> list[Symbol]:
     """HCL/Terraform blocks as symbols, named by their type and first label.
 
     `resource "aws_instance" "web" {}` becomes `aws_instance.web`; `variable
@@ -257,7 +262,7 @@ _SEXPR_DEFINITIONS: dict[str, str] = {
 }
 
 
-def extract_sexpr_definitions(root: Any, source: str) -> list[Symbol]:
+def extract_sexpr_definitions(root: Any, source: bytes) -> list[Symbol]:
     """Lisp-family definitions: `(defn name …)`, `(define (name …) …)`.
 
     The form's first symbol selects the definition kind, and the name is the
@@ -293,7 +298,7 @@ def extract_sexpr_definitions(root: Any, source: str) -> list[Symbol]:
     return symbols
 
 
-def _sexpr_name(node: Any, source: str) -> str | None:
+def _sexpr_name(node: Any, source: bytes) -> str | None:
     """The defined name: the child after the head symbol.
 
     Two shapes exist. `(defn add-two [a] …)` puts the name in the *next* child;
@@ -322,7 +327,7 @@ def _sexpr_name(node: Any, source: str) -> str | None:
     return None
 
 
-def extract_cmake(root: Any, source: str) -> list[Symbol]:
+def extract_cmake(root: Any, source: bytes) -> list[Symbol]:
     """CMake `function()`/`macro()`: the name is the first command argument.
 
     `function_def` has no fields; the name lives in
@@ -361,7 +366,7 @@ def extract_cmake(root: Any, source: str) -> list[Symbol]:
     return symbols
 
 
-def extract_r_assignment(root: Any, source: str) -> list[Symbol]:
+def extract_r_assignment(root: Any, source: bytes) -> list[Symbol]:
     """R's `name <- function(...)` / `name = function(...)` definitions.
 
     `function_definition` is an anonymous value in R; the name is the `lhs` of
@@ -387,7 +392,7 @@ def extract_r_assignment(root: Any, source: str) -> list[Symbol]:
                 kind="function",
                 line=node.start_point[0] + 1,
                 line_end=node.end_point[0] + 1,
-                signature=source.encode("utf-8")[node.start_byte : rhs.end_byte]
+                signature=source[node.start_byte : rhs.end_byte]
                 .decode("utf-8")
                 .rstrip()
                 .splitlines()[0]
@@ -417,7 +422,7 @@ _ELIXIR_DEFINITIONS: dict[str, str] = {
 }
 
 
-def extract_elixir(root: Any, source: str) -> list[Symbol]:
+def extract_elixir(root: Any, source: bytes) -> list[Symbol]:
     """Elixir definitions: a `call` whose `target` is a `def*` keyword.
 
     The defined name is the first identifier inside the call's `arguments`
@@ -450,7 +455,7 @@ def extract_elixir(root: Any, source: str) -> list[Symbol]:
     return symbols
 
 
-def _elixir_name(node: Any, source: str) -> str | None:
+def _elixir_name(node: Any, source: bytes) -> str | None:
     """The defined name from the call's `arguments` node.
 
     `arguments` is a child *node*, not a tree-sitter field, so it is located by
@@ -499,7 +504,7 @@ _TEMPLATE_TAG = re.compile(r"\{%[-+]?\s*([A-Za-z_]\w*)\s+(?:\s*[A-Za-z_][\w.]*\s
 _TEMPLATE_NAME = re.compile(r"[A-Za-z_][\w.]*")
 
 
-def extract_twig(root: Any, source: str) -> list[Symbol]:
+def extract_twig(root: Any, source: bytes) -> list[Symbol]:
     """Twig `{% macro name(…) %}` and `{% block name %}` declarations.
 
     `macro_statement` and `tag_statement` carry no fields, and both include their
@@ -520,7 +525,7 @@ def extract_twig(root: Any, source: str) -> list[Symbol]:
                 (c for c in node.named_children if c.type == "parameters"), None
             )
             end = parameters.start_byte if parameters is not None else node.end_byte
-            name = text(node, source)[: end - node.start_byte].split(maxsplit=1)[-1]
+            name = source[node.start_byte : end].decode("utf-8").split(maxsplit=1)[-1]
             name = name.split("(", 1)[0].strip() or None
         elif node.type == "tag_statement":
             tag = next(
@@ -549,13 +554,17 @@ def extract_twig(root: Any, source: str) -> list[Symbol]:
                 kind=kind,
                 line=node.start_point[0] + 1,
                 line_end=node.end_point[0] + 1,
-                signature=text(node, source).strip() or None,
+                # Header line only, like Jinja: the whole macro body must
+                # not become the signature (F-25).
+                signature=(
+                    (text(node, source).strip().splitlines() or [""])[0].strip() or None
+                ),
             )
         )
     return symbols
 
 
-def extract_jinja(root: Any, source: str) -> list[Symbol]:
+def extract_jinja(root: Any, source: bytes) -> list[Symbol]:
     """Jinja `{% macro name(…) %}`, `{% call name(…) %}` and `{% block name %}`.
 
     The grammar collapses every statement tag into `jinja_expression` (statement

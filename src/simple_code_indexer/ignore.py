@@ -32,7 +32,21 @@ class IgnoreRules:
     def __init__(self, workspace_root: Path) -> None:
         self._root = workspace_root
         self._cache: dict[str, tuple[int, GitIgnoreSpec | None]] = {}
+        # F-16: applicable-spec lists per directory — without this, every
+        # file re-stats every ancestor .gitignore. Revalidated coarsely by
+        # re-statting only the root .gitignore and files that existed when
+        # the entry was built; `invalidate()` (watcher .gitignore events)
+        # and fresh instances (sweeps) pick up deeper creations at once.
+        self._applicable: dict[
+            str, tuple[list[tuple[int, GitIgnoreSpec]], tuple[tuple[str, int], ...]]
+        ] = {}
         self._lock = threading.Lock()
+
+    def invalidate(self) -> None:
+        """Drop all cached specs; the next check re-reads from disk."""
+        with self._lock:
+            self._cache.clear()
+            self._applicable.clear()
 
     def is_ignored(self, rel: str, *, is_dir: bool = False) -> bool:
         """Decide a workspace-relative POSIX path; deeper ignore files win.
@@ -50,13 +64,39 @@ class IgnoreRules:
                 return True
         return self._decide(specs, parts, len(parts) - 1, is_dir=is_dir)
 
+    def _marker(self, rel_dir: str) -> int:
+        path = (
+            self._root / rel_dir / GITIGNORE_NAME
+            if rel_dir
+            else self._root / GITIGNORE_NAME
+        )
+        try:
+            return path.stat().st_mtime_ns
+        except OSError:
+            return -1
+
     def _applicable_specs(self, parts: list[str]) -> list[tuple[int, GitIgnoreSpec]]:
-        """Existing ignore files for the path, deepest first."""
+        """Existing ignore files for the path, deepest first (cached per dir)."""
+        dir_key = "/".join(parts[:-1])
+        with self._lock:
+            cached = self._applicable.get(dir_key)
+        if cached is not None:
+            cached_specs, cached_markers = cached
+            if all(
+                self._marker(rel_dir) == marker for rel_dir, marker in cached_markers
+            ):
+                return cached_specs
         specs: list[tuple[int, GitIgnoreSpec]] = []
+        markers: list[tuple[str, int]] = []
         for depth in range(len(parts) - 1, -1, -1):
-            spec = self._spec("/".join(parts[:depth]))
+            rel_dir = "/".join(parts[:depth])
+            spec, marker = self._spec_and_marker(rel_dir)
             if spec is not None:
                 specs.append((depth, spec))
+            if depth == 0 or marker >= 0:
+                markers.append((rel_dir, marker))
+        with self._lock:
+            self._applicable[dir_key] = (specs, tuple(markers))
         return specs
 
     @staticmethod
@@ -81,18 +121,18 @@ class IgnoreRules:
         return False
 
     def _spec(self, rel_dir: str) -> GitIgnoreSpec | None:
+        return self._spec_and_marker(rel_dir)[0]
+
+    def _spec_and_marker(self, rel_dir: str) -> tuple[GitIgnoreSpec | None, int]:
         if rel_dir:
             path = self._root / rel_dir / GITIGNORE_NAME
         else:
             path = self._root / GITIGNORE_NAME
-        try:
-            marker = path.stat().st_mtime_ns
-        except OSError:
-            marker = -1
+        marker = self._marker(rel_dir)
         with self._lock:
             cached = self._cache.get(rel_dir)
             if cached is not None and cached[0] == marker:
-                return cached[1]
+                return cached[1], marker
         spec: GitIgnoreSpec | None = None
         if marker >= 0:
             try:
@@ -102,4 +142,4 @@ class IgnoreRules:
                 logger.warning("ignoring unparsable %s", path, exc_info=True)
         with self._lock:
             self._cache[rel_dir] = (marker, spec)
-        return spec
+        return spec, marker

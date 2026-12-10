@@ -7,10 +7,10 @@ from pathlib import Path
 
 import pytest
 
+from conftest import make_settings
 from simple_code_indexer import db, embed, indexer, logging_setup, watcher
-from simple_code_indexer.config import IGNORE_DIRS, Settings
+from simple_code_indexer.config import Settings
 from simple_code_indexer.errors import EmbedError
-from simple_code_indexer.registry import get_registry
 
 
 @pytest.fixture(autouse=True)
@@ -24,21 +24,13 @@ def _no_embed_network(monkeypatch) -> None:
 
 
 def _settings(workspace: Path, *, debounce_ms: int = 100) -> Settings:
-    registry = get_registry()
-    return Settings(
-        workspace_root=workspace,
-        index_db_path=workspace / ".simple-ci" / "index.db",
-        qdrant_url="http://localhost:6333",
-        qdrant_collection="code_index_2560",
-        embed_base_url="http://localhost:1",  # hermetic: fail-soft embed path
+    return make_settings(
+        workspace,
         embed_model="Qwen3-Embedding-4B-Q6_K",
         embed_dim=2560,
-        embed_timeout_s=15.0,
+        qdrant_collection="code_index_2560",
         sweep_seconds=3600.0,
         debounce_ms=debounce_ms,
-        allowed_exts=registry.extension_allowlist(),
-        allowed_filenames=registry.filename_allowlist(),
-        ignore_dirs=IGNORE_DIRS,
     )
 
 
@@ -49,6 +41,23 @@ def _wait_for(predicate, timeout: float = 5.0) -> bool:
             return True
         time.sleep(0.05)
     return False
+
+
+def _drain_after_sentinel(handler, work_queue, tmp_path: Path) -> list:
+    """Queue a valid sentinel event and drain everything it flushes past.
+
+    Replaces fixed-sleep absence assertions (F-31): ignored events fired
+    before the sentinel had the same debounce window to (wrongly) enqueue,
+    so once the sentinel lands, anything else in the queue is a real leak.
+    """
+    from watchdog.events import FileCreatedEvent
+
+    handler.on_created(FileCreatedEvent(str(tmp_path / "sentinel.cpp")))
+    assert _wait_for(lambda: not work_queue.empty(), timeout=3.0)
+    items = []
+    while not work_queue.empty():
+        items.append(work_queue.get_nowait())
+    return items
 
 
 def test_watcher_indexes_file_on_save(tmp_path: Path) -> None:
@@ -97,11 +106,60 @@ def test_debounce_collapses_event_burst(tmp_path: Path) -> None:
 
     for _ in range(6):
         handler.on_modified(FileModifiedEvent(path))
-    time.sleep(0.05)
     assert work_queue.empty(), "event enqueued before the debounce window closed"
     assert _wait_for(lambda: not work_queue.empty(), timeout=2.0)
-    time.sleep(0.3)
-    assert work_queue.qsize() == 1, "burst was not collapsed to one work item"
+    # Sentinel with the same debounce: any duplicate burst item was due in
+    # the same window and would already be queued alongside the sentinel.
+    from watchdog.events import FileCreatedEvent
+
+    handler.on_created(FileCreatedEvent(str(tmp_path / "sentinel.cpp")))
+    assert _wait_for(lambda: work_queue.qsize() >= 2, timeout=2.0)
+    items = []
+    while not work_queue.empty():
+        items.append(work_queue.get_nowait())
+    assert [item.path.name for item in items if hasattr(item, "path")] == [
+        "burst.cpp",
+        "sentinel.cpp",
+    ], "burst was not collapsed to one work item"
+
+
+def test_distinct_path_burst_uses_one_scheduler_thread(tmp_path: Path) -> None:
+    """F-04: 2,000 distinct paths must not spawn 2,000 Timer threads."""
+    settings = _settings(tmp_path, debounce_ms=50)
+    work_queue: indexer.WorkQueue = indexer.new_work_queue()
+    handler = watcher.build_handler(settings, work_queue)
+    from watchdog.events import FileModifiedEvent
+
+    def schedulers() -> int:
+        return sum(1 for t in threading.enumerate() if t.name == "watcher-scheduler")
+
+    try:
+        before = schedulers()
+        for i in range(2000):
+            handler.on_modified(FileModifiedEvent(str(tmp_path / f"f{i}.cpp")))
+        assert schedulers() - before <= 1
+        assert _wait_for(lambda: work_queue.qsize() >= 100, timeout=5.0)
+    finally:
+        handler.close()  # type: ignore[attr-defined]
+
+
+def test_directory_move_and_delete_queue_a_sweep(tmp_path: Path) -> None:
+    """F-05: directory moves/deletes queue SWEEP_REQUEST, not just a log."""
+    settings = _settings(tmp_path)
+    work_queue: indexer.WorkQueue = indexer.new_work_queue()
+    handler = watcher.build_handler(settings, work_queue)
+    from watchdog.events import DirDeletedEvent, DirMovedEvent
+
+    src = tmp_path / "src"
+    dest = tmp_path / "lib"
+    src.mkdir()
+    handler.on_moved(DirMovedEvent(str(src), str(dest)))
+    handler.on_deleted(DirDeletedEvent(str(dest)))
+
+    items = []
+    while not work_queue.empty():
+        items.append(work_queue.get_nowait())
+    assert items.count(indexer.SWEEP_REQUEST) == 2
 
 
 def test_queued_events_are_watcher_activity(tmp_path: Path) -> None:
@@ -116,12 +174,17 @@ def test_queued_events_are_watcher_activity(tmp_path: Path) -> None:
     assert _wait_for(lambda: indexer.watcher_activity() > before, timeout=2.0), (
         "a queued index event did not count as watcher activity"
     )
+    while not work_queue.empty():  # drain the activity item before the negatives
+        work_queue.get_nowait()
 
     ignored = indexer.watcher_activity()
     handler.on_created(FileCreatedEvent(str(tmp_path / "notes.md")))
     handler.on_modified(FileModifiedEvent(str(tmp_path / ".venv" / "x.py")))
-    time.sleep(0.2)
-    assert indexer.watcher_activity() == ignored
+    items = _drain_after_sentinel(handler, work_queue, tmp_path)
+    assert [item.path.name for item in items if hasattr(item, "path")] == [
+        "sentinel.cpp"
+    ]
+    assert indexer.watcher_activity() > ignored  # only the sentinel counted
 
 
 def test_ignored_and_temp_events_are_dropped(
@@ -148,8 +211,10 @@ def test_ignored_and_temp_events_are_dropped(
         )
         handler.on_created(DirCreatedEvent(str(tmp_path / "node_modules")))
         handler.on_deleted(FileDeletedEvent(str(tmp_path / ".git" / "config")))
-    time.sleep(0.3)
-    assert work_queue.empty()
+    items = _drain_after_sentinel(handler, work_queue, tmp_path)
+    assert [item.path.name for item in items if hasattr(item, "path")] == [
+        "sentinel.cpp"
+    ]
     # Ignored dirs/files must be dropped before any event logging: a logged
     # event writes the active log file, which is itself watched (ISS-9 loop).
     assert [
@@ -175,9 +240,12 @@ def test_gitignored_events_are_dropped(
     with caplog.at_level(logging.DEBUG, logger="simple_code_indexer.watcher"):
         caplog.clear()
         handler.on_created(FileCreatedEvent(str(tmp_path / "artifacts" / "probe.py")))
-    time.sleep(0.3)
-    assert work_queue.empty()
-    assert caplog.records == []
+        items = _drain_after_sentinel(handler, work_queue, tmp_path)
+    assert [item.path.name for item in items if hasattr(item, "path")] == [
+        "sentinel.cpp"
+    ]
+    # Only the sentinel's own lines may be logged; nothing for artifacts/.
+    assert not [r for r in caplog.records if "artifacts" in r.getMessage()]
 
 
 def test_a_nested_negation_cannot_queue_a_file_under_an_ignored_dir(
@@ -196,8 +264,10 @@ def test_a_nested_negation_cannot_queue_a_file_under_an_ignored_dir(
     handler.on_created(
         FileCreatedEvent(str(tmp_path / "artifacts" / "sub" / "keep.py"))
     )
-    time.sleep(0.3)
-    assert work_queue.empty()
+    items = _drain_after_sentinel(handler, work_queue, tmp_path)
+    assert [item.path.name for item in items if hasattr(item, "path")] == [
+        "sentinel.cpp"
+    ]
 
 
 def test_idle_server_does_not_grow_its_own_log(

@@ -3,18 +3,19 @@ from pathlib import Path
 
 import pytest
 
+from conftest import make_settings
 from simple_code_indexer import (
     db,
     embed,
     faiss_store,
     indexer,
     qdrant_store,
+    runtime,
     sqlite_vec_store,
 )
-from simple_code_indexer.config import IGNORE_DIRS, Settings
+from simple_code_indexer.config import Settings
 from simple_code_indexer.errors import EmbedError
 from simple_code_indexer.languages import catalog
-from simple_code_indexer.registry import get_registry
 
 FIXTURE = """\
 #include <cstdint>
@@ -37,21 +38,11 @@ def _no_embed_network(monkeypatch) -> None:
 
 
 def _settings(workspace: Path) -> Settings:
-    registry = get_registry()
-    return Settings(
-        workspace_root=workspace,
-        index_db_path=workspace / ".simple-ci" / "index.db",
-        qdrant_url="http://localhost:6333",
-        qdrant_collection="code_index_2560",
-        embed_base_url="http://localhost:1",  # hermetic: fail-soft embed path
+    return make_settings(
+        workspace,
         embed_model="Qwen3-Embedding-4B-Q6_K",
         embed_dim=2560,
-        embed_timeout_s=15.0,
-        sweep_seconds=45.0,
-        debounce_ms=400,
-        allowed_exts=registry.extension_allowlist(),
-        allowed_filenames=registry.filename_allowlist(),
-        ignore_dirs=IGNORE_DIRS,
+        qdrant_collection="code_index_2560",
         vector_store="qdrant",
     )
 
@@ -152,6 +143,129 @@ def test_reembed_stops_at_the_first_failing_file(tmp_path: Path, monkeypatch) ->
     monkeypatch.setattr(embed, "embed_texts", _fail)
     assert indexer.reembed_pending(settings) == 0
     assert len(calls) == 1
+
+
+def test_oversized_and_non_regular_files_are_skipped(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """T-3b: the writer never reads a huge or non-regular file whole."""
+    settings = _settings(tmp_path)
+    monkeypatch.setattr(indexer, "MAX_FILE_BYTES", 10)
+    big = tmp_path / "big.cpp"
+    big.write_text("int this_file_is_far_more_than_ten_bytes() { return 1; }\n")
+
+    assert indexer.index_one_file(settings, big).status == "skipped_filtered"
+
+    directory = tmp_path / "dir.cpp"
+    directory.mkdir()
+    assert indexer.index_one_file(settings, directory).status == "skipped_filtered"
+
+
+def test_sweep_embed_circuit_breaker_stops_after_first_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """T-3b: one embed failure per sweep pass, then lexical-only indexing."""
+    settings = _settings(tmp_path)
+    calls: list[list[str]] = []
+
+    def _fail(settings: Settings, texts: list[str]) -> list[list[float]]:
+        calls.append(texts)
+        embed.LAST_OK = False
+        raise EmbedError("down")
+
+    monkeypatch.setattr(embed, "embed_texts", _fail)
+    for name in ("a.cpp", "b.cpp", "c.cpp"):
+        (tmp_path / name).write_text(
+            f"int {name[0]}() {{ return 1; }}", encoding="utf-8"
+        )
+
+    stats = indexer.sweep(settings)
+
+    assert stats.indexed == 3
+    assert len(calls) == 1  # breaker engaged after the first file
+    with db.connect(settings.index_db_path, readonly=True) as conn:
+        assert db.embedding_counts(conn)["pending"] > 0
+
+
+def test_reembed_pending_pages_by_path(tmp_path: Path, monkeypatch) -> None:
+    """T-3b: pending paths are processed a page at a time until none remain."""
+    settings = _settings(tmp_path)
+    for name in ("a.cpp", "b.cpp", "c.cpp"):
+        (tmp_path / name).write_text(
+            f"int {name[0]}() {{ return 1; }}", encoding="utf-8"
+        )
+    indexer.sweep(settings)  # autouse stub fails: all chunks pending
+
+    def _embed(settings: Settings, texts: list[str]) -> list[list[float]]:
+        return [[0.0] * 8 for _ in texts]
+
+    monkeypatch.setattr(embed, "embed_texts", _embed)
+    monkeypatch.setattr(
+        qdrant_store, "upsert_chunks", lambda _s, path, items: _ids(path, items)
+    )
+    real_paths = db.pending_embedding_paths
+
+    def small_pages(conn, *, limit: int = 100, after: str | None = None):
+        return real_paths(conn, limit=2, after=after)
+
+    monkeypatch.setattr(db, "pending_embedding_paths", small_pages)
+
+    assert indexer.reembed_pending(settings) == 3
+    with db.connect(settings.index_db_path, readonly=True) as conn:
+        assert db.embedding_counts(conn)["pending"] == 0
+
+
+def test_reembed_pending_stops_when_recording_state_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """ISS-001: a failed embedding_state write ends the pass, not a livelock."""
+    import sqlite3
+
+    settings = _settings(tmp_path)
+    (tmp_path / "a.cpp").write_text("int a() { return 1; }", encoding="utf-8")
+    indexer.sweep(settings)  # autouse stub fails: chunk pending
+
+    monkeypatch.setattr(
+        embed, "embed_texts", lambda _s, texts: [[0.0] * 8 for _ in texts]
+    )
+    monkeypatch.setattr(
+        qdrant_store,
+        "upsert_chunks",
+        lambda _s, path, items: ["vec"] * len(items),
+    )
+
+    def _fail(conn, rows) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db, "record_embedding_state", _fail)
+
+    assert indexer.reembed_pending(settings) == 0
+
+
+def test_chunks_needing_embedding_empty_page_means_none(tmp_path: Path) -> None:
+    """ISS-008: paths=[] is an empty page, not a request for every chunk."""
+    settings = _settings(tmp_path)
+    (tmp_path / "a.cpp").write_text("int a() { return 1; }", encoding="utf-8")
+    indexer.sweep(settings)  # autouse stub fails: chunk pending
+
+    with db.connect(settings.index_db_path, readonly=True) as conn:
+        assert db.chunks_needing_embedding(conn, paths=[]) == []
+        assert db.chunks_needing_embedding(conn) != []
+
+
+def test_readonly_connect_strips_extended_length_prefix(tmp_path: Path) -> None:
+    """resolve() can keep a \\?\\ prefix under race (ntpath); RO connect must cope."""
+    import sys
+
+    if sys.platform != "win32":
+        pytest.skip("extended-length prefixes are a Windows path form")
+    settings = _settings(tmp_path)
+    indexer.sweep(settings)  # creates index.db
+
+    prefixed = Path("\\\\?\\" + str(settings.index_db_path.resolve()))
+    assert str(prefixed.resolve()).startswith("\\\\?\\")
+    with db.connect(prefixed, readonly=True) as conn:
+        assert conn.execute("SELECT 1").fetchone()[0] == 1
 
 
 def test_a_short_embedding_response_is_recorded_as_an_error(
@@ -348,6 +462,24 @@ def test_pending_embedding_count_counts_unembedded_chunks(
     assert indexer.pending_embedding_count(settings) > 0
 
 
+def test_indexing_many_files_ensures_schema_once(tmp_path: Path, monkeypatch) -> None:
+    """F-16: the DDL script runs O(1) times per process, not per file."""
+    settings = _settings(tmp_path)
+    real_ensure = db.ensure_schema
+    calls: list[int] = []
+
+    def counting_ensure(conn) -> None:
+        calls.append(1)
+        real_ensure(conn)
+
+    monkeypatch.setattr(db, "ensure_schema", counting_ensure)
+    for i in range(3):
+        source = tmp_path / f"f{i}.cpp"
+        source.write_text(FIXTURE, encoding="utf-8")
+        indexer.index_one_file(settings, source)
+    assert len(calls) == 1
+
+
 def test_sweep_generation_advances(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
     before = indexer.SWEEP_GENERATION
@@ -388,6 +520,68 @@ def test_backfill_symbols_is_stamped_with_the_map_version(tmp_path: Path) -> Non
 
     with db.connect(settings.index_db_path) as conn:
         assert db.get_meta(conn, "symbol_map_version") == catalog.SYMBOL_MAP_VERSION
+
+
+def test_backfill_records_a_partial_failure_and_retries_only_that_file(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """F-13 + ISS-003: a failure is retried on its own, not by re-parsing everything."""
+    settings = _settings(tmp_path)
+    ok = tmp_path / "ok.cpp"
+    bad = tmp_path / "bad.cpp"
+    ok.write_text(FIXTURE, encoding="utf-8")
+    bad.write_text(FIXTURE, encoding="utf-8")
+    indexer.index_one_file(settings, ok)
+    indexer.index_one_file(settings, bad)
+
+    from simple_code_indexer import parse
+
+    real = parse.extract_symbols
+    attempted: list[str] = []
+
+    def flaky(path: Path, source: str):
+        attempted.append(path.name)
+        if path.name == "bad.cpp":
+            raise RuntimeError("boom")
+        return real(path, source)
+
+    monkeypatch.setattr(parse, "extract_symbols", flaky)
+    assert indexer.backfill_symbols(settings) == 1
+    assert sorted(attempted) == ["bad.cpp", "ok.cpp"]
+    with db.connect(settings.index_db_path) as conn:
+        # The map is current for every file that could be parsed, and the one
+        # failure is recorded so the next startup retries it alone.
+        assert db.get_meta(conn, "symbol_map_version") == catalog.SYMBOL_MAP_VERSION
+        assert db.symbol_backfill_failures(conn) == {"bad.cpp"}
+
+    attempted.clear()
+    assert indexer.backfill_symbols(settings) == 0
+    assert attempted == ["bad.cpp"]  # the good file is not re-parsed
+    with db.connect(settings.index_db_path) as conn:
+        assert db.symbol_backfill_failures(conn) == {"bad.cpp"}
+
+    # A retry that succeeds clears the record.
+    monkeypatch.setattr(parse, "extract_symbols", real)
+    assert indexer.backfill_symbols(settings) == 1
+    with db.connect(settings.index_db_path) as conn:
+        assert db.symbol_backfill_failures(conn) == set()
+
+
+def test_stale_symbol_maps_are_retried_while_failures_are_recorded(
+    tmp_path: Path,
+) -> None:
+    """ISS-003: recorded failures keep the backfill armed without un-stamping."""
+    settings = _settings(tmp_path)
+    source = tmp_path / "widget.cpp"
+    source.write_text(FIXTURE, encoding="utf-8")
+    indexer.index_one_file(settings, source)
+    indexer.backfill_symbols(settings)
+
+    assert runtime._symbol_maps_stale(settings) is False
+    with db.connect(settings.index_db_path) as conn, conn:
+        db.set_meta(conn, db.SYMBOL_MAP_FAILED_KEY, "widget.cpp")
+
+    assert runtime._symbol_maps_stale(settings) is True
 
 
 def test_backfill_symbols_tolerates_a_missing_file(tmp_path: Path) -> None:
