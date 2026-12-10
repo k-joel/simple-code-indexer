@@ -606,7 +606,10 @@ to `vector_id` with a guarded `ALTER TABLE ... RENAME COLUMN`.
 
 `db.ensure_index_identity` binds one database to one vector store:
 
-- Qdrant identity: `(qdrant_url, qdrant_collection)`.
+- Qdrant identity: `(qdrant_url, qdrant_collection, embed_fingerprint)` — the
+  fingerprint is required because a *pinned* collection name does not encode the
+  embedding model, so a same-dimension model switch would otherwise share one
+  binding and mix vector spaces (ADR-033, ISS-001).
 - FAISS identity: `(faiss_path, "<dim>:<embed_fingerprint>")`.
 - sqlite-vec identity: `("sqlite-vec", "<dim>:<embed_fingerprint>")` — the path is
   deliberately absent because the vectors live inside this same database, so
@@ -818,7 +821,7 @@ Package: `src/simple_code_indexer/` (import `simple_code_indexer`).
 | `sidecar/` | daemon, reader session, JSON control protocol, discovery paths, lease registry |
 | `languages/` | generated `catalog.py`, `LanguageSpec`, specialized extractors |
 | `harnesses/` | MCP-client plugins: install entries + runtime workspace hooks |
-| `setup_wizard/` | prompts, probes, GPU detection, compose/model provisioning, install/uninstall |
+| `setup_wizard/` | argv parsing (`cli.py`), prompts, probes, GPU detection, compose/model provisioning, install/uninstall; the uv bootstrap script is version-pinned (ADR-035) |
 
 Repo-root entry points:
 
@@ -882,8 +885,10 @@ Prompt resolution is environment > explicit file value > model default. Empty
 string disables that side. Templates are validated at load time for their
 placeholders (`{query}` or `{title}`/`{content}`); a bad placeholder raises
 `ConfigError`. `embedding_fingerprint` is
-`sha256(document_prefix + "\0" + CHUNKER_VERSION)[:8]` — it changes only when
-stored vectors change, so query-prompt edits do not force a re-embed.
+`sha256(embed_model + "\0" + document_prefix + "\0" + CHUNKER_VERSION)[:8]`
+(ADR-033) — it changes only when stored vectors change, so query-prompt edits
+do not force a re-embed, but switching embedding models (even at the same
+dimension) invalidates stored vectors instead of mixing vector spaces.
 
 `Registry` supplies `allowed_exts` (catalog extensions, data formats excluded) and
 `allowed_filenames` (exact names such as `Dockerfile`). `ignore_dirs` is fixed:
@@ -1014,6 +1019,10 @@ Writes happen only in the writer role. Readers use `try_connect_readonly`.
   rewrites only `symbols`. It never re-chunks, re-embeds, or touches the vector
   store, so a map upgrade costs one parse per file. A map change must bump this
   constant, never `catalog.VERSION`, which drops rows and forces a re-embed.
+  A file that still exists but cannot be read or parsed is recorded in
+  `meta.symbol_map_failed` (newline-separated paths): the version is stamped
+  once every target was *attempted*, and `runtime._symbol_maps_stale` retries
+  just those paths on the next start (ISS-003).
 
 ### 7.4 `embed.py` and `model_prompts.py`
 
@@ -1053,7 +1062,12 @@ Covered in §6.2. Notable concurrency rules:
   `vector_labels` mapping; `flush` writes and clears dirty flags under the same
   lock.
 - Qdrant collection creation is serialized in-process and tolerant of losing a
-  create race to another process.
+  create race to another process. Creation also ensures a KEYWORD payload index
+  on `path`, which the per-file cleanup scroll/filter depends on (ISS-005).
+- Reads widen their KNN page only when a full page under-delivers, and pay for
+  the table count on that path alone (ISS-004); a file's label-existence check
+  is batched so a very large file never exceeds SQLite's parameter limit
+  (ISS-002).
 - `describe` returns the `<index.db>#vec_chunks` binding, the FAISS file path, or
   the Qdrant collection for status/logs.
 
@@ -1247,8 +1261,10 @@ search continue. `get_status.services` reports
 
 ### 7.15 `harnesses/` and `setup_wizard/`
 
-A harness plugin is a plain module loaded from `src/simple_code_indexer/harnesses/`,
-`<repo>/harnesses/`, or `<workspace>/harnesses/`; a user plugin overrides a builtin by `NAME`. It
+A harness plugin is a plain module loaded from `src/simple_code_indexer/harnesses/` (builtins) or
+this checkout's tracked `<repo>/harnesses/` (drop-ins); a user plugin overrides a builtin by `NAME`.
+The **workspace's own** `harnesses/` directory is never a plugin source: this tool indexes untrusted
+trees, and a file inside the tree being indexed must not be executed (F-01, ISS-011). It
 declares `NAME`, `LABEL`, detection dirs/binaries (`HOME_DIRS` / `BINARIES`, with optional
 `PROBE_ARGS`), global **and project** config paths (`GLOBAL_CONFIGS` / `LOCAL_CONFIGS`), format
 (`json`, `toml`, or `yaml`), the config root key, and optional `entry`/`render`/`remove` callables.
@@ -1411,7 +1427,7 @@ Input: `symbol` (string, required). A single match is returned flat:
 {
   "symbol": "calculateWidgetChecksum",
   "kind": "function",
-  "defined_in": "widget_checksum.cpp",
+  "defined_in": "widget.cpp",
   "line": 9,
   "line_end": 20,
   "signature": "uint32_t calculateWidgetChecksum(const Widget&)",
@@ -1501,7 +1517,7 @@ message.
 
 ### 9.1 Error handling
 
-`IndexerError` is the base for `EmbedError`, `ParseError`,
+`IndexerError` is the base for `EmbedError`,
 `VectorStoreUnavailable` (with `QdrantUnavailable`), `ConfigError`, and
 `WorkspaceBusy`. Exceptions are caught at process and tool boundaries, never
 with bare `except:`. Indexing and vector work fail soft: one bad file, an
@@ -1512,6 +1528,9 @@ at startup (`ConfigError`, `WorkspaceBusy` → exit).
 ### 9.2 Concurrency and consistency
 
 - Exactly one writer per workspace, enforced by an OS advisory lease.
+- One workspace per process (ADR-034): writer/status state (`LAST_OK` flags,
+  sweep stats, observer/parser caches) is process-global, so embedding the
+  indexer for multiple workspaces in one process is unsupported.
 - Readers open SQLite `mode=ro` and use only read-only vector-store entry
   points. They never call `ensure_schema`, `flush`, `reset`, `reconcile`,
   `upsert_chunks`, or a delete path.
@@ -1566,7 +1585,7 @@ won (`env`, `roots`, `harness:<name>`, or `cwd`).
 | Extension | Mechanism | Rules |
 |---|---|---|
 | Language support | Generated table in `languages/catalog.py` | one `LanguageSpec` per language (`name` == `grammar`); `DATA_FORMATS` are never registered; hand-maintained overrides live in `tools/gen_language_catalog.py`; re-run the tool rather than editing the table |
-| Harness support | Drop-in module in `harnesses/` or workspace `harnesses/` | config paths (global + project), format, root key, optional entry/render/remove, optional `cli_add`/`cli_remove`; global or project scope in the wizard; user overrides builtin by `NAME` |
+| Harness support | Drop-in module in this checkout's `harnesses/` (never `<workspace>/harnesses/`) | config paths (global + project), format, root key, optional entry/render/remove, optional `cli_add`/`cli_remove`; global or project scope in the wizard; user overrides builtin by `NAME` |
 | Vector backend | New module in `src/simple_code_indexer/` plus one `_STORES` entry in `vector_store.py` | must implement the whole `STORE_CONTRACT` (writer and read-only query paths, identity/describe, flush/reconcile/age); `tests/test_vector_store.py` enforces it |
 | Embedding model | Catalog entry plus `model_prompts.defaults_for_model` | dimension is probed, never trusted; document-prompt or chunker changes alter the vector identity |
 | Managed service | `service` block under `embedding` or `qdrant` | fail-soft; readiness waits bounded by `startup_timeout_s` |

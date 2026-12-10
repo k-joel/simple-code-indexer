@@ -159,6 +159,9 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
 | [029](#adr-029-2026-11-28-the-install-record-is-name--scope-validated-against-detection) | The install record is `name` + `scope`, validated against detection |
 | [030](#adr-030-2026-11-29-process-inspection-and-the-writer-lease-use-psutil-and-filelock) | Process inspection and the writer lease use `psutil` and `filelock` |
 | [032](#adr-032-2026-11-29-writer-liveness-is-a-process-probe) | Writer liveness is a process probe |
+| [033](#adr-033-2026-12-10-the-vector-identity-includes-the-embedding-model) | The vector identity includes the embedding model |
+| [034](#adr-034-2026-12-10-one-workspace-per-process) | One workspace per process |
+| [035](#adr-035-2026-12-10-remote-bootstrap-scripts-are-version-pinned-or-accepted-risk) | Remote bootstrap scripts are version-pinned or accepted risk |
 
 ---
 
@@ -347,9 +350,10 @@ them itself.
 environment, and runs a wizard that configures the embedding endpoint, provisions Docker containers when
 asked, probes the embedding dimension, writes `~/.simple-ci/config.yaml`, and registers detected
 harnesses. A `service` block names a container the writer starts and waits for at boot. Harness support
-is a plugin folder (`src/simple_code_indexer/harnesses/`, user drop-ins in `<repo>/harnesses/` and
-`<workspace>/harnesses/`); a bad plugin is skipped, never fatal, and a user drop-in overrides a builtin
-by `NAME`. Harnesses are the only plugin axis.
+is a plugin folder (`src/simple_code_indexer/harnesses/`, user drop-ins in this checkout's tracked
+`<repo>/harnesses/` only — a workspace's own `harnesses/` is never loaded, because the tree being
+indexed must not be treated as code); a bad plugin is skipped, never fatal, and a user drop-in
+overrides a builtin by `NAME`. Harnesses are the only plugin axis.
 
 ### Consequences
 
@@ -1052,3 +1056,86 @@ process check rather than a timestamp comparison, so a crashed writer that left 
 not-ok. `writer_age_s` measures uptime, which is what the number actually is.
 
 **Bad**: A `get_status` fallback now costs one process probe per call (a few ms).
+
+## ADR-033 (2026-12-10): The vector identity includes the embedding model
+
+### Context
+
+Store identity was `dim:fingerprint` where the fingerprint covered only the document prompt and
+chunker version. Two different embedding models at the same dimension therefore shared one identity:
+switching models kept old vectors for untouched files, wrote new-model vectors for edited files, and
+compared queries against both spaces in a single index — silent retrieval corruption with no error.
+
+### Decision
+
+`embedding_fingerprint` includes `embed_model`. The derived Qdrant collection path digest widens from
+8 to 16 hex chars, and workspace-path normalization case-folds only on case-insensitive platforms
+(Windows/macOS), so `/srv/App` and `/srv/app` no longer collide on case-sensitive filesystems.
+
+### Consequences
+
+**Good**: A model switch is an identity change, so stores invalidate and re-embed cleanly instead of
+mixing spaces. Collection names resist birthday collisions at realistic workspace counts.
+
+**Bad**: Upgrading re-embeds once (fingerprints and derived collection names change), and an
+alias-only model rename can force a needless re-embed. This is the safe direction: a needless
+re-embed costs time, a mixed-space index costs correctness.
+
+## ADR-034 (2026-12-10): One workspace per process
+
+### Context
+
+Status and liveness state (`embed.LAST_OK`, one `LAST_OK` per vector backend, FAISS `_index`/`_dirty`,
+`indexer.LAST_SWEEP*`, `services.LAST_STATE`, `watcher._OBSERVER`, `parse._parsers`) lives in
+process-global singletons. That is safe under the production topology — one writer process per
+workspace, readers read-only — but it leaks anywhere else: tests reset privates in `try/finally`,
+`last_ok(settings)` ignores its `settings` argument, and embedding the indexer twice in one process
+would silently share state across workspaces.
+
+### Decision
+
+One workspace per process is a supported-topology invariant, recorded here rather than redesigned
+away. Per-store state objects and per-workspace keying (FAISS state by `(path, dim)`, schema-ready
+by file identity) are deferred until library-style embedding is an actual requirement. The cheap
+correctness pins are kept: `(pid, create_time)` liveness, identity-checked lease removal, and
+per-backend success timestamps for `vector_index_age_s`.
+
+### Consequences
+
+**Good**: No rip-out of every backend's globals for a topology nobody runs; the invariant is now
+explicit, so a future multi-workspace embedding feature knows exactly what to rework first.
+
+**Bad**: `last_ok(settings)` still describes the last operation by *any* settings in the process,
+and tests may still reset privates. Both are acceptable while one writer owns one workspace per
+process (ADR-014); they become bugs the moment that changes.
+
+**Update (ISS-005, 2026-12-10)**: schema-ready tracking is no longer deferred — `db.ensure_schema_once`
+keys by file identity (`st_dev`/`st_ino`), so a deleted-and-recreated `index.db` under the same path
+in a long-lived writer is re-ensured instead of failing with "no such table". The remaining deferred
+items (per-store state objects, FAISS state by `(path, dim)`) are unchanged.
+
+## ADR-035 (2026-12-10): Remote bootstrap scripts are version-pinned or accepted risk
+
+### Context
+
+Setup can bootstrap prerequisites by executing a vendor script (`irm … | iex` / `curl … | sh`):
+uv in `setup_wizard/install.py`, Docker Engine in `setup_wizard/prereqs.py`. A floating "latest"
+URL means a compromised endpoint executes whatever it serves at setup time; with no `shell=True`
+anywhere and argv lists everywhere else, these two pipes are the exception.
+
+### Decision
+
+The uv bootstrap is pinned to `UV_INSTALL_VERSION` (`https://astral.sh/uv/<version>/install.sh`,
+redirecting to that release's immutable asset) and the exact URL is printed before it runs. The
+Docker Engine script (`https://get.docker.com`) has no versioned equivalent and stays accepted
+risk: it is prompt-gated, TLS-served by Docker, and the alternative (a hand-rolled Engine install)
+is strictly worse. Checksum verification before execution is deferred — the pipe-to-shell shape
+makes it a restructuring, not a flag.
+
+### Consequences
+
+**Good**: The uv path — the one reachable from an explicit `--install-only` — cannot silently drift
+to a new script; bumping the pin is a one-line diff next to the lockfile's version.
+
+**Bad**: A pinned bootstrap ages (0.12.23 until someone bumps it), and the Docker script remains
+unpinned accepted risk. Both are recorded here so the exposure is a decision, not an oversight.

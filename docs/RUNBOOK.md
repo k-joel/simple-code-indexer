@@ -654,11 +654,12 @@ Checks whether `symbol_lookup` can resolve symbols in the languages a workspace 
    Get-Content .simple-ci\log\writer.log | Select-String 'symbol backfill'
    ```
 
-   Expected: one `symbol backfill: re-parsed N/M file(s)` line after the upgrade, with `chunks_indexed` and `vectors_indexed` unchanged in `get_status`.
+   Expected: one `symbol backfill: re-parsed N/M file(s)` line after the upgrade, with `chunks_indexed` and `vectors_indexed` unchanged in `get_status`. A line ending `could not re-parse N file(s); retrying them next startup` means the version is already stamped and only those paths are retried, so a single unreadable file cannot force a full re-parse on every start.
 
 **Troubleshooting**
 
 - **`languages_without_symbol_maps` is unexpectedly large**: `SYMBOL_GAPS` is generated; a stale catalog means the constant predates the derivation. Re-run RUN-007.
+- **`symbol backfill could not re-parse ...` repeats every start**: read `meta.symbol_map_failed` (newline-separated paths, via `db.get_meta`/`db.symbol_backfill_failures`); the files exist but cannot be read or written. Fix the permissions or delete the stale rows — the backfill retries only those paths.
 - **A Vue/Svelte/Astro/Heex/Blade/Templ declaration does not resolve**: confirm the host entry carries `injections=True` in `catalog.ENTRIES`, then check that the region's injected language is one of `elixir`/`javascript`/`php_only`/`typescript` — the other targets are deliberately not indexed. Heex `<script>`/`<style>` tags stay unindexed because their query relies on `#offset!`, which the binding does not expose (see NOTES.md).
 - **A language has a map but still resolves nothing**: its tags query may describe node types the grammar uses differently from the sample the map was verified against. Re-run `tools/gen_language_catalog.py --report` and check that language's entry.
 - **Symbols did not change after a catalog update**: the map version was not bumped, so no backfill was enqueued. Bump `SYMBOL_MAP_VERSION` in the generator (not `CATALOG_VERSION`) and restart the writer.

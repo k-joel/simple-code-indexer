@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Vector identity now includes the embedding model** (ADR-033). Switching embedding models — even
+  to another model with the same dimension — invalidates stored vectors and re-embeds on upgrade,
+  instead of silently mixing two vector spaces in one index. Derived Qdrant collection names also
+  use a wider path hash, and workspace paths are case-folded only on a case-insensitive filesystem
+  (measured, not assumed from the platform).
+- Hardening across config validation (env overrides now genuinely win over invalid file values),
+  the sidecar writer lease and identity checks, watcher debouncing, and setup-wizard harness
+  installation; see the audit fix series in git history.
+- **A workspace's own `harnesses/` directory is no longer a plugin source.** Only the builtins and
+  this checkout's tracked `harnesses/` are loaded, so the tree being indexed can never inject code
+  that the server executes.
+
+### Fixed
+
+- Switching embedding models with a **pinned** `qdrant.collection` now invalidates and re-embeds
+  instead of leaving old-model points in the collection (the vector fingerprint is part of the
+  Qdrant binding).
+- A source file with more chunks than SQLite's bound-parameter limit no longer fails its vector
+  write (and re-embeds on every sweep); the existence check is batched.
+- One unreadable file no longer keeps `symbol_map_version` unstamped, which re-parsed the whole
+  index on every start. Failures are recorded and retried on their own.
+- Semantic search no longer counts the whole sqlite-vec table on every query.
+- Qdrant indexes the `path` payload field, so per-file vector cleanup stops scanning the collection.
+- `symbol_lookup` reports the *resolved* name for a single prefix hit, not the typed prefix.
+- Config-file warnings (unknown or duplicate keys) now appear in `writer.log`/`embed.log`/
+  `reader.log`, not only on stderr.
+- Drop-in plugins may declare `entry`/`render`/`remove` parameters positionally; the arity check
+  binds the call the way the call sites do.
+
 ## [0.1.1] - 2026-12-01
 
 ### Highlights
