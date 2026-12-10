@@ -385,7 +385,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return run(args)
-    except (ConfigError, OSError, ValueError) as exc:
+    except (ConfigError, OSError, TypeError, ValueError) as exc:
         print(f"benchmark failed: {exc}", file=sys.stderr)
         return 2
 

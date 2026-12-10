@@ -1,0 +1,75 @@
+name: Live service tests
+
+# F-22: real-endpoint tests (embeddings, Qdrant, multi-workspace isolation)
+# run only here — scheduled or manually dispatched, never on PRs. PR CI
+# stays hermetic; this job is where real client/server API drift surfaces.
+on:
+  schedule:
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  live:
+    name: Live endpoints
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    services:
+      qdrant:
+        image: qdrant/qdrant:latest
+        ports:
+          - 6333:6333
+    env:
+      SIMPLE_CI_LIVE: "1"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Install the project (editable)
+        run: uv sync --locked
+
+      - name: Download the default embedding model
+        run: |
+          mkdir -p "$RUNNER_TEMP/models"
+          curl -L --fail -o "$RUNNER_TEMP/models/embeddinggemma-2-BF16.gguf" \
+            "https://huggingface.co/unsloth/embeddinggemma-2-GGUF/resolve/main/embeddinggemma-2-BF16.gguf"
+
+      - name: Start the embedding service
+        run: |
+          docker run -d --name simple-ci-live-embed -p 8080:8080 \
+            -v "$RUNNER_TEMP/models:/models:ro" \
+            -e LLAMA_ARG_MODEL=/models/embeddinggemma-2-BF16.gguf \
+            -e LLAMA_ARG_ALIAS=embeddinggemma-2 \
+            -e LLAMA_ARG_EMBEDDINGS=true \
+            -e LLAMA_ARG_POOLING=mean \
+            ghcr.io/ggml-org/llama.cpp:server
+
+      - name: Wait for the live endpoints
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS -X POST http://127.0.0.1:8080/v1/embeddings \
+                 -H 'Content-Type: application/json' \
+                 -d '{"model":"embeddinggemma-2","input":"ping"}' >/dev/null 2>&1 \
+               && curl -fsS http://127.0.0.1:6333/collections >/dev/null 2>&1; then
+              echo "live endpoints ready"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "live endpoints never became ready" >&2
+          docker logs simple-ci-live-embed >&2 || true
+          exit 1
+
+      - name: Run live tests
+        run: |
+          uv run pytest -p no:cacheprovider \
+            tests/test_embed.py::test_real_endpoint_returns_configured_dim \
+            tests/test_embed.py::test_real_endpoint_splits_oversized_text \
+            tests/test_qdrant_store.py::test_roundtrip_upsert_search_delete \
+            tests/test_multi_workspace_isolation.py -q

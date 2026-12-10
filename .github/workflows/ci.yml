@@ -4,8 +4,8 @@ on:
   push:
     branches: [main]
     # Docs-only edits cannot break the suite (nothing under tests/ reads
-    # docs/, references/, README.md or harnesses/) and each run costs three
-    # OS jobs, so skip them. Anything that can change behaviour is absent
+    # docs/, references/, README.md or harnesses/) and each run costs
+    # several OS jobs, so skip them. Anything that can change behaviour is absent
     # from this list on purpose. ci.yml is NOT ignored: a workflow edit must
     # still be exercised by its own run.
     paths-ignore:
@@ -29,7 +29,8 @@ concurrency:
 
 jobs:
   test:
-    name: Test (${{ matrix.os }})
+    name: Test (${{ matrix.os }}, py${{ matrix.python-version }})
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -37,7 +38,13 @@ jobs:
         # are all win32-only code paths the suite exercises. macOS is here
         # because psutil makes Process.exe() work there, which is the only way
         # ancestor_install_dirs / the venv-trampoline check can be verified.
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # 3.13 rides along on ubuntu only: the classifiers claim both
+        # versions (F-32), and a full second OS dimension is wasteful.
+        include:
+          - { os: ubuntu-latest, python-version: "3.12" }
+          - { os: windows-latest, python-version: "3.12" }
+          - { os: macos-latest, python-version: "3.12" }
+          - { os: ubuntu-latest, python-version: "3.13" }
     runs-on: ${{ matrix.os }}
     env:
       # uv-managed interpreters are the ones that can load SQLite extensions
@@ -47,15 +54,15 @@ jobs:
       # users install this, also gives them a managed interpreter.
       UV_PYTHON_PREFERENCE: only-managed
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
           enable-cache: true
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
 
       - name: Install the project (editable)
         # `uv sync` installs the project itself editable, so the suite runs
@@ -84,14 +91,15 @@ jobs:
 
   dist:
     name: Distribution
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
 
       - name: Build
         # --no-sources: build exactly what PyPI would receive.
@@ -111,6 +119,18 @@ jobs:
           print("wheel imports OK")
           PY
 
+      - name: Sdist ships its runtime data
+        # F-32: assert templates against the sdist too — an sdist omitting
+        # setup_wizard/templates/* must not pass CI.
+        run: |
+          uv run --isolated --no-project --with ./dist/*.tar.gz python - <<'PY'
+          from simple_code_indexer.setup_wizard.provision import template_text
+
+          assert template_text("docker-compose.yml")
+          assert template_text("gpu_init.sh")
+          print("sdist templates OK")
+          PY
+
       - name: Console script works
         run: |
           uv run --isolated --no-project --with ./dist/*.whl simple-code-indexer version
@@ -118,7 +138,7 @@ jobs:
           uv run --isolated --no-project --with ./dist/*.tar.gz simple-code-indexer version
 
       - name: Store distributions
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dist
           path: dist/

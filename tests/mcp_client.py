@@ -120,6 +120,14 @@ class StdioServer:
             time.sleep(0.5)
 
     def close(self) -> None:
+        """Kill + bounded wait: a wedged server must not hang the suite."""
         if self._proc.poll() is None:
             self._proc.kill()
-        self._proc.wait()
+        try:
+            self._proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
+            try:
+                self._proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass

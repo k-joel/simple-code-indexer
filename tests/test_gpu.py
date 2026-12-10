@@ -2,39 +2,9 @@ from pathlib import Path
 
 import pytest
 
+from _helpers import FakeRunner
 from simple_code_indexer.setup_wizard import gpu
-from simple_code_indexer.setup_wizard.provision import CommandResult, Runner
-
-
-class FakeRunner(Runner):
-    def __init__(
-        self,
-        *,
-        which_map: dict[str, str] | None = None,
-        results: dict[tuple[str, ...], CommandResult] | None = None,
-        default: CommandResult | None = None,
-        console_rc: int = 0,
-    ) -> None:
-        self.which_map = which_map or {}
-        self.results = results or {}
-        self.default = default or CommandResult(1)
-        self.console_rc = console_rc
-        self.calls: list[list[str]] = []
-        self.console_calls: list[list[str]] = []
-
-    def which(self, name: str) -> str | None:
-        return self.which_map.get(name)
-
-    def run(self, argv: list[str], *, timeout: float = 15.0, cwd=None) -> CommandResult:
-        self.calls.append(list(argv))
-        for prefix, result in self.results.items():
-            if tuple(argv[: len(prefix)]) == prefix:
-                return result
-        return self.default
-
-    def run_console(self, argv: list[str], *, timeout: float = 900.0) -> int:
-        self.console_calls.append(list(argv))
-        return self.console_rc
+from simple_code_indexer.setup_wizard.provision import CommandResult
 
 
 def _sysfs(tmp_path: Path, vendor_ids: list[str]) -> Path:

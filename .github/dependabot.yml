@@ -1,0 +1,7 @@
+version: 2
+updates:
+  # Actions are SHA-pinned (F-07); Dependabot rolls the pins forward weekly.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

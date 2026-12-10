@@ -31,3 +31,4 @@ artifacts/
 .env.*
 *.token
 .mcp.json
+opencode.json

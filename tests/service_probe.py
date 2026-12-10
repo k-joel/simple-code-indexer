@@ -4,7 +4,8 @@ Usage: uv run python tests/service_probe.py
 
 Uses the workspace's resolved config (environment variables still win), so it
 probes exactly what the MCP server would use. Qdrant is optional for the default
-FAISS backend; `vector_store: qdrant` makes it mandatory.
+sqlite-vec backend; `vector_store: qdrant` makes it mandatory. A dimension
+mismatch is a failure (exit 1), not a warning.
 """
 
 from __future__ import annotations
@@ -37,9 +38,10 @@ def main() -> int:
         print(f"embeddings OK  dim={dim}  model={settings.embed_model}")
         if dim != settings.embed_dim:
             print(
-                f"embeddings WARN  configured dim={settings.embed_dim}, "
+                f"embeddings FAIL  configured dim={settings.embed_dim}, "
                 f"endpoint returned {dim}"
             )
+            return 1
     except (OSError, KeyError, IndexError, ValueError) as exc:
         print(f"embeddings FAIL {type(exc).__name__}: {exc}")
         return 1

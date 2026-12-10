@@ -188,8 +188,8 @@
       "tags": ["harnesses", "codex"]
     },
     {
-      "id": "q32-install-copy",
-      "query": "how does the installer copy the repo and sync the virtualenv",
+      "id": "q32-install-spec",
+      "query": "how does the installer choose the uv tool install spec for editable versus wheel installs",
       "expected_files": ["src/simple_code_indexer/setup_wizard/install.py"],
       "tags": ["setup", "install"]
     },
@@ -252,6 +252,36 @@
       "query": "how does the indexer avoid walking into virtualenv and cache directories",
       "expected_files": ["src/simple_code_indexer/indexer.py"],
       "tags": ["indexer"]
+    },
+    {
+      "id": "q43-sqlitevec-schema",
+      "query": "how does the sqlite-vec store create and load its vec_chunks virtual table",
+      "expected_files": ["src/simple_code_indexer/sqlite_vec_store.py"],
+      "tags": ["sqlite-vec", "default-backend"]
+    },
+    {
+      "id": "q44-sqlitevec-search",
+      "query": "how does read-only semantic search query the sqlite-vec index without creating tables",
+      "expected_files": ["src/simple_code_indexer/sqlite_vec_store.py", "src/simple_code_indexer/db.py"],
+      "tags": ["sqlite-vec", "default-backend"]
+    },
+    {
+      "id": "q45-sidecar-spawn",
+      "query": "how does a reader session spawn or reuse the per-workspace sidecar daemon",
+      "expected_files": ["src/simple_code_indexer/sidecar/client.py", "src/simple_code_indexer/sidecar/daemon.py"],
+      "tags": ["sidecar", "default-mode"]
+    },
+    {
+      "id": "q46-sidecar-lease",
+      "query": "how does the sidecar daemon register and reap reader session leases",
+      "expected_files": ["src/simple_code_indexer/sidecar/registry.py", "src/simple_code_indexer/sidecar/daemon.py"],
+      "tags": ["sidecar", "leases"]
+    },
+    {
+      "id": "q47-parent-watch",
+      "query": "how does the server detect that its harness parent process has died",
+      "expected_files": ["src/simple_code_indexer/parent_watch.py", "src/simple_code_indexer/server.py"],
+      "tags": ["parent-watch", "lifecycle"]
     }
   ]
 }

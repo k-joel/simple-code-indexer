@@ -365,10 +365,12 @@ def main(argv: list[str] | None = None) -> int:
         if container_name and not args.keep_containers:
             _docker(runner, ["rm", "-f", container_name])
     report = args.report
-    _report(results, report)
+    # JSON first (F-31): a _report schema drift must not lose both outputs
+    # after hours of Docker runs.
     (report.with_suffix(".json")).write_text(
         json.dumps(results, indent=2) + "\n", encoding="utf-8"
     )
+    _report(results, report)
     print(f"report: {report}")
     return 0 if any("error" not in item for item in results) else 1
 
