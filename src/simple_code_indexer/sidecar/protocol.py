@@ -86,6 +86,7 @@ def validate_hello(message: dict[str, Any], settings: Settings) -> str:
     if not isinstance(session_id, str) or not session_id:
         raise ProtocolError("hello requires a non-empty session_id")
     server_pid = message.get("server_pid")
-    if not isinstance(server_pid, int) or server_pid <= 0:
+    # `type() is int`: JSON true must not pass as pid 1 (bool subclasses int).
+    if type(server_pid) is not int or server_pid <= 0:
         raise ProtocolError("hello requires a positive server_pid")
     return session_id

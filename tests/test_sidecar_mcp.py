@@ -4,10 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import signal
-import subprocess
-import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -67,20 +63,9 @@ def _read_ready(workspace: Path) -> dict[str, object] | None:
 
 
 def _kill_daemon(workspace: Path) -> None:
-    payload = _read_ready(workspace)
-    pid = payload.get("pid") if payload else None
-    if isinstance(pid, int) and pid > 0:
-        if sys.platform == "win32":
-            subprocess.run(
-                ["taskkill", "/PID", str(pid), "/T", "/F"],
-                capture_output=True,
-                check=False,
-            )
-        else:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
+    from _helpers import kill_daemon
+
+    kill_daemon(workspace)
     for name in ("daemon.json", "daemon.token"):
         try:
             (workspace / ".simple-ci" / "run" / name).unlink(missing_ok=True)
@@ -89,12 +74,10 @@ def _kill_daemon(workspace: Path) -> None:
 
 
 def _wait_until(predicate, timeout: float, label: str) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return
-        time.sleep(0.1)
-    raise AssertionError(f"timed out waiting for {label}")
+    from _helpers import wait_until
+
+    if not wait_until(predicate, timeout):
+        raise AssertionError(f"timed out waiting for {label}")
 
 
 @pytest.fixture(autouse=True)

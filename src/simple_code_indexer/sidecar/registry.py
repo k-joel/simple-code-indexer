@@ -73,6 +73,17 @@ class LeaseRegistry:
         with self._lock:
             return self._leases.pop(session_id, None)
 
+    def remove_if(self, session_id: str, lease: Lease) -> Lease | None:
+        """Remove only when `lease` is still the registered object (F-15).
+
+        A disconnecting connection that never registered (or was replaced
+        by a re-registration) must not evict the live owner's lease.
+        """
+        with self._lock:
+            if self._leases.get(session_id) is not lease:
+                return None
+            return self._leases.pop(session_id, None)
+
     def snapshot(self) -> list[Lease]:
         with self._lock:
             return list(self._leases.values())

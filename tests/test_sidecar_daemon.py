@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import os
-import signal
 import subprocess
-import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -14,8 +12,8 @@ from typing import Any
 
 import pytest
 
-from simple_code_indexer.config import IGNORE_DIRS, Settings
-from simple_code_indexer.registry import get_registry
+from conftest import make_settings
+from simple_code_indexer.config import Settings
 from simple_code_indexer.sidecar import ReaderSession, paths
 from simple_code_indexer.workspace_lock import WorkspaceLock
 
@@ -26,21 +24,12 @@ SRC = REPO_ROOT / "src"
 def _settings(
     workspace: Path, *, idle_grace_s: float = 1.0, heartbeat_s: float = 0.5
 ) -> Settings:
-    registry = get_registry()
-    return Settings(
-        workspace_root=workspace,
-        index_db_path=workspace / ".simple-ci" / "index.db",
-        qdrant_url="http://localhost:6333",
-        qdrant_collection="code_index_test",
+    return make_settings(
+        workspace,
         embed_base_url="http://127.0.0.1:9",
-        embed_model="test-model",
-        embed_dim=8,
         embed_timeout_s=1.0,
         sweep_seconds=0.0,
         debounce_ms=100,
-        allowed_exts=registry.extension_allowlist(),
-        allowed_filenames=registry.filename_allowlist(),
-        ignore_dirs=IGNORE_DIRS,
         vector_store="faiss",
         mode="sidecar",
         idle_grace_s=idle_grace_s,
@@ -66,31 +55,18 @@ def _env(monkeypatch: pytest.MonkeyPatch, workspace: Path, *, grace: float) -> N
 
 
 def _kill_daemon(settings: Settings) -> None:
-    ready = paths.read_ready(settings)
-    if ready is not None:
-        pid = int(ready["pid"])
-        if sys.platform == "win32":
-            subprocess.run(
-                ["taskkill", "/PID", str(pid), "/T", "/F"],
-                capture_output=True,
-                check=False,
-            )
-        else:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
+    from _helpers import kill_daemon
+
+    kill_daemon(settings.workspace_root)
     paths.clear_ready(settings)
     paths.clear_token(settings)
 
 
 def _wait_until(predicate, timeout: float, label: str) -> None:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return
-        time.sleep(0.1)
-    raise AssertionError(f"timed out waiting for {label}")
+    from _helpers import wait_until
+
+    if not wait_until(predicate, timeout):
+        raise AssertionError(f"timed out waiting for {label}")
 
 
 def _lease_free(settings: Settings) -> bool:
@@ -140,6 +116,9 @@ def test_daemon_registers_then_exits_after_grace(
         status = session.status(5.0)
         assert status is not None
         assert status["sessions"] == 1
+        # ISS-014: the writer's embedding health reaches the reader (nothing has
+        # been embedded in this fresh workspace, so it is truthfully False).
+        assert status["embed_ok"] is False
         assert (tmp_path / ".simple-ci" / "log" / "writer.log").is_file()
     finally:
         session.close()

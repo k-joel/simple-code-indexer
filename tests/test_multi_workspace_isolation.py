@@ -6,19 +6,11 @@ embedding service is down.
 
 from __future__ import annotations
 
-import json
 import os
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
-import pytest
-
 from mcp_client import StdioServer
-
-EMBED_BASE_URL = os.environ.get("SIMPLE_CI_EMBED_BASE_URL", "http://localhost:8080")
-STEP_TIMEOUT_S = 60.0
 
 # Ambient overrides would break the per-workspace contract under test.
 _CHILD_ENV_EXCLUDES = (
@@ -43,32 +35,6 @@ def _child_env() -> dict[str, str]:
     env["SIMPLE_CI_MODE"] = "embedded"
     env["SIMPLE_CI_VECTOR_STORE"] = "faiss"
     return env
-
-
-def _reachable(url: str) -> bool:
-    request = urllib.request.Request(
-        url.rstrip("/") + "/v1/embeddings",
-        data=b'{"model":"Qwen3-Embedding-4B-Q6_K","input":"ping"}',
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=8) as response:
-            if response.status != 200:
-                return False
-            body = json.loads(response.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
-        return False
-    data = body.get("data") if isinstance(body, dict) else None
-    if not isinstance(data, list) or not data:
-        return False
-    vector = data[0].get("embedding") if isinstance(data[0], dict) else None
-    return isinstance(vector, list) and len(vector) == 2560
-
-
-pytestmark = pytest.mark.skipif(
-    not _reachable(EMBED_BASE_URL), reason="embeddings not reachable"
-)
 
 
 def _observation_files(observed: dict[str, Any]) -> set[str]:
@@ -113,7 +79,12 @@ def _observe(workspace: Path, own: str, other: str) -> dict[str, Any]:
         server.close()
 
 
-def test_two_workspaces_get_separate_vector_files(tmp_path: Path) -> None:
+def test_two_workspaces_get_separate_vector_files(
+    tmp_path: Path, live_embed_settings
+) -> None:
+    # F-22: gated by the live fixture (SIMPLE_CI_LIVE=1 + reachable endpoint
+    # at the configured dim), never by a collection-time HTTP probe.
+    assert live_embed_settings.embed_dim > 0
     workspace_a = tmp_path / "alpha-project"
     workspace_b = tmp_path / "beta-project"
     fixtures = (

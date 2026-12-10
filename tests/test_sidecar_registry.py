@@ -45,6 +45,18 @@ def test_register_heartbeat_and_remove() -> None:
     assert registry.heartbeat("a") is False
 
 
+def test_remove_if_only_removes_the_registered_lease() -> None:
+    """F-15: a non-owning connection cannot evict someone else's lease."""
+    registry = LeaseRegistry()
+    owner = _lease("a")
+    registry.register(owner)
+
+    assert registry.remove_if("a", _lease("a")) is None
+    assert len(registry) == 1
+    assert registry.remove_if("a", owner) is owner
+    assert len(registry) == 0
+
+
 def test_expired_leases_are_returned_only_after_the_timeout() -> None:
     clock = _Clock()
     registry = LeaseRegistry(clock=clock)

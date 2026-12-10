@@ -33,7 +33,6 @@ from simple_code_indexer import (
     services,
     vector_store,
     watcher,
-    workspace_lock,
 )
 from simple_code_indexer.config import Settings, load_settings
 from simple_code_indexer.errors import (
@@ -107,6 +106,7 @@ def _status_payload(
     *,
     role: str = "writer",
     session: ReaderSession | None = None,
+    started_at: float | None = None,
 ) -> dict[str, Any]:
     try:
         with db.try_connect_readonly(settings.index_db_path) as conn:
@@ -164,7 +164,11 @@ def _status_payload(
         "index_ready": index_ready,
         "writer_pid": os.getpid() if role == "writer" else None,
         "writer_ok": role == "writer",
-        "writer_age_s": 0.0 if role == "writer" else None,
+        "writer_age_s": (
+            (time.monotonic() - started_at)
+            if (role == "writer" and started_at is not None)
+            else (0.0 if role == "writer" else None)
+        ),
         "writer_log_file": str(log_file) if log_file else None,
         "daemon_endpoint": None,
         "sessions": 1 if role == "writer" else 0,
@@ -190,6 +194,8 @@ def _status_payload(
                 "ignored_dirs": int(status.get("ignored_dirs") or 0),
                 "ignored_files": int(status.get("ignored_files") or 0),
                 "vector_store_ok": status.get("vector_store_ok"),
+                # ISS-014: the writer's embedding health, not this process's.
+                "embed_ok": bool(status.get("embed_ok")),
                 "services": status.get("services") or {},
                 "vector_index_age_s": status.get("vector_index_age_s"),
             }
@@ -418,6 +424,7 @@ def _symbol_lookup(settings: Settings, args: dict[str, Any]) -> dict[str, Any]:
                     "symbol": name,
                     "found": False,
                     "matches": [],
+                    "truncated": False,
                     "ready": False,
                     "message": "index is not ready yet",
                 }
@@ -428,6 +435,7 @@ def _symbol_lookup(settings: Settings, args: dict[str, Any]) -> dict[str, Any]:
             "symbol": name,
             "found": False,
             "matches": [],
+            "truncated": False,
             "ready": False,
             "message": "index is not ready yet",
         }
@@ -445,15 +453,27 @@ def _symbol_lookup(settings: Settings, args: dict[str, Any]) -> dict[str, Any]:
 
     coverage = _symbol_coverage(settings)
 
-    if not symbols:
-        return {"symbol": name, "found": False, "matches": [], **coverage}
-    if len(symbols) == 1:
-        return flat(symbols[0])
-    return {
+    # F-24: one stable shape for 0/1/many hits; flat fields stay additively
+    # on the single-hit payload for existing clients.
+    truncated = len(symbols) > 100
+    symbols = symbols[:100]
+    matches = [flat(s) for s in sorted(symbols, key=lambda s: s.path or "")]
+    payload: dict[str, Any] = {
         "symbol": name,
-        "found": True,
-        "matches": [flat(s) for s in sorted(symbols, key=lambda s: s.path or "")],
+        "found": bool(matches),
+        "matches": matches,
+        "truncated": truncated,
     }
+    if not matches:
+        payload.update(coverage)
+    if len(matches) == 1:
+        payload.update(flat(symbols[0]))
+        # `found`/`matches` keep the envelope values; `symbol` stays the
+        # *resolved* name from `flat()` rather than the requested text, so a
+        # prefix lookup reports the definition it found (ISS-006).
+        payload["found"] = True
+        payload["matches"] = matches
+    return payload
 
 
 def _tool_summary(name: str, args: dict[str, Any]) -> str:
@@ -476,7 +496,7 @@ def _result_summary(name: str, payload: dict[str, Any]) -> str:
     if name == "search_code":
         return f"{len(payload.get('hits') or [])} hit(s)"
     if name == "symbol_lookup":
-        count = 1 if "line" in payload else len(payload.get("matches") or [])
+        count = len(payload.get("matches") or [])
         return f"{count} match(es)"
     return ""
 
@@ -488,11 +508,14 @@ def _call_tool(
     *,
     role: str = "writer",
     session: ReaderSession | None = None,
+    started_at: float | None = None,
 ) -> types.CallToolResult:
     started = time.perf_counter()
     try:
         if name == "get_status":
-            payload = _status_payload(settings, role=role, session=session)
+            payload = _status_payload(
+                settings, role=role, session=session, started_at=started_at
+            )
         elif name == "search_code":
             payload = _search_code(settings, args, readonly=role == "reader")
         elif name == "symbol_lookup":
@@ -560,18 +583,27 @@ class ServerState:
                 if self._pinned is not None
                 else await mcp_roots.first_workspace(session)
             )
-            try:
-                settings = load_settings(
-                    mcp_workspace=roots,
-                    cli_workspace=self._pinned,
-                    cli_harness=self._harness,
-                    cli_index_db=self._index_db,
-                )
-            except ConfigError as exc:
-                logger.error("%s", exc)
-                self._exit(1)
-                raise
-            self._start(settings)
+            # F-02: settings load + runtime start are synchronous I/O; keep
+            # them off the event loop (startup happens exactly once, under
+            # the lock above).
+            await asyncio.to_thread(self._load_and_start, roots)
+
+    def _load_and_start(self, roots: Any) -> None:
+        # ISS-010: config warnings fire here, before `configure_file` in
+        # `_start`; buffer them so they land in the workspace log too.
+        logging_setup.capture_early_warnings()
+        try:
+            settings = load_settings(
+                mcp_workspace=roots,
+                cli_workspace=self._pinned,
+                cli_harness=self._harness,
+                cli_index_db=self._index_db,
+            )
+        except ConfigError as exc:
+            logger.error("%s", exc)
+            self._exit(1)
+            raise
+        self._start(settings)
 
     def _start(self, settings: Settings) -> None:
         if settings.mode == "embedded":
@@ -629,12 +661,20 @@ def _build_server(state: ServerState) -> Server:
     ) -> types.CallToolResult:
         await state.ensure_started(ctx.session)
         assert state.settings is not None
-        return _call_tool(
+        # F-02: tool bodies do blocking HTTP/SQLite work; never run them on
+        # the event loop (the parent watchdog shares it). Thread-safety
+        # audit: tool paths open a fresh readonly connection per call in the
+        # worker thread, embed/backend LAST_OK are plain bool writes, and
+        # no tool path parses symbols — parse._parsers is only mutated by
+        # the writer/prefetch threads, as before.
+        return await asyncio.to_thread(
+            _call_tool,
             state.settings,
             params.name,
             params.arguments or {},
             role=state.role,
             session=state.session,
+            started_at=state._started_at,
         )
 
     async def on_initialized(ctx: Any, params: types.NotificationParams) -> None:
@@ -649,19 +689,6 @@ def _build_server(state: ServerState) -> Server:
         "notifications/initialized", types.NotificationParams, on_initialized
     )
     return server
-
-
-def _acquire_workspace_lock(index_db_path: Path) -> workspace_lock.WorkspaceLock:
-    """Enforce one writer per workspace; the lease dies with the process."""
-    lock = workspace_lock.WorkspaceLock(index_db_path)
-    if not lock.acquire():
-        logger.error(
-            "another simple-code-indexer already owns %s; refusing to start",
-            index_db_path,
-        )
-        raise SystemExit(1)
-    logger.info("workspace lock acquired: %s", index_db_path)
-    return lock
 
 
 async def _serve(

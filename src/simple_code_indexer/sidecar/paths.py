@@ -74,16 +74,28 @@ def _private(path: Path) -> None:
         pass
 
 
-def write_ready(settings: Settings, *, pid: int, endpoint: str) -> Path:
-    """Publish the endpoint only after the daemon is ready to serve."""
+def write_ready(
+    settings: Settings,
+    *,
+    pid: int,
+    endpoint: str,
+    create_time: float | None = None,
+) -> Path:
+    """Publish the endpoint only after the daemon is ready to serve.
+
+    `create_time` (psutil, F-15) pins the pid so readers can tell a
+    recycled pid from the live daemon; omitted by older writers.
+    """
     paths = state_paths(settings)
     paths.ready.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
+    payload: dict[str, Any] = {
         "protocol": PROTOCOL_VERSION,
         "pid": pid,
         "endpoint": endpoint,
         "workspace": str(settings.workspace_root.resolve()),
     }
+    if create_time is not None:
+        payload["create_time"] = create_time
     temporary = paths.ready.with_name(paths.ready.name + ".tmp")
     temporary.write_text(json.dumps(payload), encoding="utf-8")
     _private(temporary)
@@ -101,7 +113,7 @@ def read_ready(settings: Settings) -> dict[str, Any] | None:
         return None
     if payload.get("protocol") != PROTOCOL_VERSION:
         return None
-    if not isinstance(payload.get("pid"), int) or payload["pid"] <= 0:
+    if type(payload.get("pid")) is not int or payload["pid"] <= 0:
         return None
     if not isinstance(payload.get("endpoint"), str) or not payload["endpoint"]:
         return None
@@ -155,9 +167,9 @@ def read_spawn_claim(settings: Settings) -> dict[str, Any] | None:
         return None
     if not isinstance(payload, dict):
         return None
-    if not isinstance(payload.get("pid"), int) or payload["pid"] <= 0:
+    if type(payload.get("pid")) is not int or payload["pid"] <= 0:
         return None
-    if not isinstance(payload.get("at"), (int, float)):
+    if type(payload.get("at")) not in (int, float):
         return None
     return payload
 
@@ -169,8 +181,21 @@ def clear_spawn_claim(settings: Settings) -> None:
 def write_token(settings: Settings, token: str) -> Path:
     paths = state_paths(settings)
     paths.token.parent.mkdir(parents=True, exist_ok=True)
-    paths.token.write_text(token, encoding="utf-8")
-    _private(paths.token)
+    # F-20: unique temp + 0600 before the secret bytes land, then replace
+    # (never write-then-chmod the live token path).
+    fd, temporary_name = tempfile.mkstemp(
+        dir=paths.token.parent, prefix=paths.token.name + ".", suffix=".tmp"
+    )
+    temporary = Path(temporary_name)
+    try:
+        if os.name == "posix":
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(token)
+        os.replace(temporary, paths.token)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
     return paths.token
 
 

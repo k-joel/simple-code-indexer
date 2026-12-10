@@ -20,7 +20,7 @@ from multiprocessing.connection import Client, Listener
 from pathlib import Path
 from typing import Any
 
-from simple_code_indexer import logging_setup, parent_watch, runtime
+from simple_code_indexer import embed, logging_setup, parent_watch, runtime
 from simple_code_indexer.config import Settings, load_settings
 from simple_code_indexer.errors import WorkspaceBusy
 from simple_code_indexer.sidecar import paths, protocol
@@ -69,7 +69,12 @@ class SidecarDaemon:
             return 1
         try:
             self._open_listener()
-            paths.write_ready(self.settings, pid=os.getpid(), endpoint=self.endpoint)
+            paths.write_ready(
+                self.settings,
+                pid=os.getpid(),
+                endpoint=self.endpoint,
+                create_time=parent_watch.process_create_time(os.getpid()),
+            )
             self._ready_written = True
             atexit.register(self._shutdown)
             self._install_signal_handlers()
@@ -139,6 +144,7 @@ class SidecarDaemon:
         session_id: str | None = None
         hello: dict[str, Any] | None = None
         registered = False
+        my_lease: Lease | None = None
         try:
             hello = protocol.receive_message(connection, timeout=self._timeout())
             if hello is None:
@@ -181,9 +187,8 @@ class SidecarDaemon:
                             connection, {"type": protocol.ERROR, "code": "draining"}
                         )
                         continue
-                    self._registry.register(
-                        self._make_lease(session_id, hello, connection)
-                    )
+                    my_lease = self._make_lease(session_id, hello, connection)
+                    self._registry.register(my_lease)
                     registered = True
                     self._last_session_at = time.monotonic()
                     logger.info(
@@ -227,8 +232,10 @@ class SidecarDaemon:
         except (protocol.ProtocolError, OSError, EOFError):
             logger.debug("sidecar client disconnected", exc_info=True)
         finally:
-            if session_id is not None:
-                removed = self._registry.remove(session_id)
+            if session_id is not None and registered and my_lease is not None:
+                # F-15: only the owning connection may remove its own lease;
+                # a hello-only peer echoing this session id evicts nothing.
+                removed = self._registry.remove_if(session_id, my_lease)
                 if removed is not None:
                     removed.close()
                 logger.info(
@@ -275,12 +282,12 @@ class SidecarDaemon:
             now = time.monotonic()
             timeout = max(1.0, 3.0 * self.settings.heartbeat_s)
             for lease in self._registry.expired(timeout, now=now):
-                if self._registry.remove(lease.session_id) is not None:
+                if self._registry.remove_if(lease.session_id, lease) is not None:
                     logger.info("reaping stale sidecar session %s", lease.session_id)
                     lease.close()
             for lease in self._registry.snapshot():
                 if not lease.process_alive() and (
-                    self._registry.remove(lease.session_id) is not None
+                    self._registry.remove_if(lease.session_id, lease) is not None
                 ):
                     logger.info(
                         "reaping sidecar session %s (server exited)",
@@ -309,6 +316,9 @@ class SidecarDaemon:
             "ignored_dirs": writer["ignored_dirs"],
             "ignored_files": writer["ignored_files"],
             "vector_store_ok": writer["vector_store_ok"],
+            # ISS-014: the daemon *is* the writing process, so its
+            # `embed.LAST_OK` is the value a reader cannot observe itself.
+            "embed_ok": embed.LAST_OK is True,
             "services": writer["services"],
             "vector_index_age_s": writer["vector_index_age_s"],
             "writer_log_file": str(
@@ -422,6 +432,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     workspace = Path(args.workspace).resolve() if args.workspace else None
     index_db = Path(args.index_db).resolve() if args.index_db else None
+    # ISS-010: keep config warnings until writer.log exists, then replay them.
+    logging_setup.capture_early_warnings()
     settings = load_settings(cli_workspace=workspace, cli_index_db=index_db)
     if workspace is not None and workspace != settings.workspace_root:
         print(

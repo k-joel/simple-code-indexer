@@ -74,6 +74,7 @@ class ReaderSession:
         self._conn: Any | None = None
         self._connected = False
         self._cached: dict[str, Any] | None = None
+        self._cached_at: float | None = None
         self._children: list[subprocess.Popen[Any]] = []
         self._last_spawn_at = 0.0
         self._spawn_attempts = 0
@@ -83,8 +84,22 @@ class ReaderSession:
     def connected(self) -> bool:
         return self._connected
 
-    def cached_status(self) -> dict[str, Any] | None:
+    def _fresh_cached(self) -> dict[str, Any] | None:
+        """Cached status until it expires (F-23): 3 heartbeat intervals.
+
+        After expiry the caller falls back to local writer-state probing
+        instead of reporting a long-dead daemon as healthy forever.
+        """
+        if self._cached is None or self._cached_at is None:
+            return None
+        if time.monotonic() - self._cached_at > max(
+            10.0, 3.0 * self.settings.heartbeat_s
+        ):
+            return None
         return self._cached
+
+    def cached_status(self) -> dict[str, Any] | None:
+        return self._fresh_cached()
 
     def start(self) -> bool:
         """Try one bounded attach, then keep reconnecting in the background."""
@@ -139,17 +154,18 @@ class ReaderSession:
         """Ask the daemon for its status; never blocks longer than `timeout`."""
         connection = self._conn
         if connection is None or self._closed.is_set():
-            return self._cached
+            return self._fresh_cached()
         try:
             reply = protocol.request(
                 connection, {"type": protocol.STATUS}, timeout, self._lock
             )
         except (protocol.ProtocolError, OSError, EOFError):
             self._disconnect()
-            return self._cached
+            return self._fresh_cached()
         if reply.get("type") != protocol.STATUS:
-            return self._cached
+            return self._fresh_cached()
         self._cached = reply
+        self._cached_at = time.monotonic()
         return reply
 
     def _supervise(self) -> None:
@@ -185,14 +201,13 @@ class ReaderSession:
         if ready is None:
             logger.debug("reader session %s: no sidecar ready file", self.session_id)
             return False
-        if not self._pid_alive(ready["pid"]):
+        if not self._pid_alive(ready["pid"], self._ready_create_time(ready)):
             logger.info(
                 "reader session %s: stale sidecar pid %s; clearing discovery",
                 self.session_id,
                 ready["pid"],
             )
-            paths.clear_ready(self.settings)
-            paths.clear_token(self.settings)
+            self._clear_stale_ready(ready)
             return False
         token = paths.read_token(self.settings)
         if token is None:
@@ -250,6 +265,7 @@ class ReaderSession:
         status = registered.get("status")
         if isinstance(status, dict):
             self._cached = status
+            self._cached_at = time.monotonic()
         logger.info(
             "reader session %s registered with the sidecar writer "
             "(daemon=%s, endpoint=%s, sessions=%s)",
@@ -283,11 +299,12 @@ class ReaderSession:
         if now - self._last_spawn_at < cooldown:
             return
         ready = paths.read_ready(self.settings)
-        if ready is not None:
-            if self._pid_alive(ready["pid"]):
-                return
-            paths.clear_ready(self.settings)
-            paths.clear_token(self.settings)
+        if ready is not None and self._pid_alive(
+            ready["pid"], self._ready_create_time(ready)
+        ):
+            return
+        # F-15: stale discovery is cleared only under the spawn lock below,
+        # after re-reading it — never here, unlocked, from a stale snapshot.
         lock = workspace_lock.FileLock(self.state_paths.spawn_lock)
         try:
             acquired = lock.acquire()
@@ -298,8 +315,17 @@ class ReaderSession:
             return
         try:
             ready = paths.read_ready(self.settings)
-            if ready is not None and self._pid_alive(ready["pid"]):
+            if ready is not None and self._pid_alive(
+                ready["pid"], self._ready_create_time(ready)
+            ):
                 return
+            if ready is not None:
+                self._clear_stale_ready(ready, locked=True)
+                ready = paths.read_ready(self.settings)
+                if ready is not None and self._pid_alive(
+                    ready["pid"], self._ready_create_time(ready)
+                ):
+                    return
             if self._spawn_in_flight():
                 return
             self._last_spawn_at = now
@@ -387,13 +413,55 @@ class ReaderSession:
             harness.close()
 
     @staticmethod
-    def _pid_alive(pid: int) -> bool:
+    def _ready_create_time(ready: dict[str, Any]) -> float | None:
+        value = ready.get("create_time")
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return float(value)
+
+    @staticmethod
+    def _pid_alive(pid: int, create_time: float | None = None) -> bool:
         try:
-            watched = parent_watch.watch_process(pid, "sidecar")
+            return parent_watch.pid_alive(pid, create_time)
         except Exception:
             logger.debug("cannot check sidecar pid %d", pid, exc_info=True)
             return False
-        if watched is None:
+
+    def _clear_stale_ready(
+        self, stale: dict[str, Any], *, locked: bool = False
+    ) -> bool:
+        """Clear discovery files only if they still hold `stale` (F-15).
+
+        Taken under the spawn lock (unless the caller already holds it) and
+        re-read + snapshot-compared, so a daemon that respawned and
+        republished in the meantime never has its files truncated.
+        """
+
+        def clear_if_same() -> bool:
+            current = paths.read_ready(self.settings)
+            if current is None:
+                return False
+            if (
+                current.get("pid") != stale.get("pid")
+                or current.get("endpoint") != stale.get("endpoint")
+                or self._ready_create_time(current) != self._ready_create_time(stale)
+            ):
+                return False
+            paths.clear_ready(self.settings)
+            paths.clear_token(self.settings)
+            return True
+
+        if locked:
+            return clear_if_same()
+        lock = workspace_lock.FileLock(self.state_paths.spawn_lock)
+        try:
+            acquired = lock.acquire()
+        except OSError:
+            logger.warning("cannot take the sidecar spawn lock", exc_info=True)
             return False
-        watched.close()
-        return True
+        if not acquired:
+            return False
+        try:
+            return clear_if_same()
+        finally:
+            lock.release()

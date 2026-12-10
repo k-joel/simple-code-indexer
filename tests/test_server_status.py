@@ -7,32 +7,16 @@ from typing import Any, cast
 
 import pytest
 
+from conftest import make_settings
 from simple_code_indexer import db, embed, server, vector_store
-from simple_code_indexer.config import IGNORE_DIRS, Settings
+from simple_code_indexer.config import Settings
 from simple_code_indexer.errors import EmbedError
 from simple_code_indexer.models import Chunk, FileRecord, VectorHit
-from simple_code_indexer.registry import get_registry
 from simple_code_indexer.sidecar import ReaderSession
 
 
 def _settings(workspace: Path) -> Settings:
-    registry = get_registry()
-    return Settings(
-        workspace_root=workspace,
-        index_db_path=workspace / ".simple-ci" / "index.db",
-        qdrant_url="http://localhost:6333",
-        qdrant_collection="code_index_test",
-        embed_base_url="http://localhost:1",
-        embed_model="test-model",
-        embed_dim=8,
-        embed_timeout_s=15.0,
-        sweep_seconds=45.0,
-        debounce_ms=400,
-        allowed_exts=registry.extension_allowlist(),
-        allowed_filenames=registry.filename_allowlist(),
-        ignore_dirs=IGNORE_DIRS,
-        vector_store="faiss",
-    )
+    return make_settings(workspace, vector_store="faiss")
 
 
 def _seed(settings: Settings, statuses: list[str | None]) -> None:
@@ -223,6 +207,7 @@ def test_status_payload_merges_the_daemon_status_in_reader_mode(
         "ignored_dirs": 3,
         "ignored_files": 4,
         "vector_store_ok": True,
+        "embed_ok": True,
         "services": {"embedding": "running"},
         "vector_index_age_s": 5.0,
     }
@@ -245,6 +230,8 @@ def test_status_payload_merges_the_daemon_status_in_reader_mode(
     assert payload["ignored_files"] == 4
     assert payload["vector_index_age_s"] == 5.0
     assert payload["vectors_indexed"] == 1
+    # ISS-014: the reader reports the *writer's* embedding health.
+    assert payload["embed_ok"] is True
 
 
 def test_status_payload_reports_a_missing_index(tmp_path: Path) -> None:

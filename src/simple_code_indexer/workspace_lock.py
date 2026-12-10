@@ -41,8 +41,10 @@ class FileLock:
     def release(self) -> None:
         if not self._held:
             return
-        self._held = False
+        # F-30: clear _held only after the underlying release succeeds, so a
+        # failed release does not leave this instance believing it is free.
         self._lock.release()
+        self._held = False
 
 
 class WorkspaceLock(FileLock):

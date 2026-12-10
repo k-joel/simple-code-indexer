@@ -7,27 +7,18 @@ from typing import Any, cast
 
 import pytest
 
-from simple_code_indexer.config import IGNORE_DIRS, Settings
-from simple_code_indexer.registry import get_registry
+from conftest import make_settings
+from simple_code_indexer.config import Settings
 from simple_code_indexer.sidecar import ReaderSession, client
 
 
 def _settings(workspace: Path) -> Settings:
-    registry = get_registry()
-    return Settings(
-        workspace_root=workspace,
-        index_db_path=workspace / ".simple-ci" / "index.db",
-        qdrant_url="http://localhost:6333",
-        qdrant_collection="code_index_test",
+    return make_settings(
+        workspace,
         embed_base_url="http://127.0.0.1:9",
-        embed_model="test-model",
-        embed_dim=8,
         embed_timeout_s=1.0,
         sweep_seconds=0.0,
         debounce_ms=100,
-        allowed_exts=registry.extension_allowlist(),
-        allowed_filenames=registry.filename_allowlist(),
-        ignore_dirs=IGNORE_DIRS,
         vector_store="faiss",
         mode="sidecar",
         idle_grace_s=1.0,
@@ -62,6 +53,48 @@ def test_spawn_if_needed_waits_for_the_running_daemon(
     session._children = cast(Any, [_Child(alive=False)])
     session._spawn_if_needed()
     assert spawned == [True]
+
+
+def test_pid_alive_distinguishes_a_reused_pid(tmp_path: Path) -> None:
+    """F-15: same pid, wrong create_time reads as dead."""
+    import os
+
+    session = ReaderSession(_settings(tmp_path))
+    own_create_time = client.parent_watch.process_create_time(os.getpid())
+    assert own_create_time is not None
+    assert session._pid_alive(os.getpid(), own_create_time) is True
+    assert session._pid_alive(os.getpid(), own_create_time - 3600.0) is False
+
+
+def test_clear_stale_ready_only_clears_the_matched_snapshot(tmp_path: Path) -> None:
+    """F-15: a respawned daemon's fresh files survive a stale clear."""
+    settings = _settings(tmp_path)
+    session = ReaderSession(settings)
+    client.paths.write_ready(settings, pid=111, endpoint="ep-new", create_time=200.0)
+    client.paths.write_token(settings, "secret")
+
+    stale = {"pid": 999, "endpoint": "ep-old", "create_time": 100.0}
+    assert session._clear_stale_ready(stale) is False
+    current = client.paths.read_ready(settings)
+    assert current is not None and current["pid"] == 111
+    assert client.paths.read_token(settings) == "secret"
+
+    assert session._clear_stale_ready(current) is True
+    assert client.paths.read_ready(settings) is None
+    assert client.paths.read_token(settings) is None
+
+
+def test_cached_status_expires(tmp_path: Path) -> None:
+    """F-23: cached daemon status is not served forever after disconnect."""
+    import time
+
+    session = ReaderSession(_settings(tmp_path))
+    session._cached = {"writer_ok": True}
+    session._cached_at = time.monotonic()
+    assert session.cached_status() == {"writer_ok": True}
+
+    session._cached_at = time.monotonic() - 1000.0
+    assert session.cached_status() is None
 
 
 def test_spawn_daemon_uses_a_windowless_console(

@@ -3,35 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from pathlib import Path
-from typing import ClassVar, NoReturn
+from types import SimpleNamespace
+from typing import Any, ClassVar, NoReturn
 
 import pytest
+from mcp import types
 
+from conftest import make_settings
 from simple_code_indexer import logging_setup, mcp_roots, server
-from simple_code_indexer.config import IGNORE_DIRS, Settings
-from simple_code_indexer.registry import get_registry
+from simple_code_indexer.config import Settings
 
 
 def _settings(workspace: Path, *, mode: str = "sidecar") -> Settings:
-    registry = get_registry()
-    return Settings(
-        workspace_root=workspace,
-        index_db_path=workspace / ".simple-ci" / "index.db",
-        qdrant_url="http://localhost:6333",
-        qdrant_collection="code_index_test",
-        embed_base_url="http://localhost:1",
-        embed_model="test-model",
-        embed_dim=8,
-        embed_timeout_s=15.0,
-        sweep_seconds=0.0,
-        debounce_ms=400,
-        allowed_exts=registry.extension_allowlist(),
-        allowed_filenames=registry.filename_allowlist(),
-        ignore_dirs=IGNORE_DIRS,
-        vector_store="sqlite-vec",
-        mode=mode,
-    )
+    return make_settings(workspace, sweep_seconds=0.0, mode=mode)
 
 
 class FakeReader:
@@ -100,6 +86,46 @@ def test_ensure_started_resolves_the_workspace_once(
     state.cleanup_once()
     state.cleanup_once()
     assert FakeReader.instances[0].closes == 1
+
+
+def test_on_call_tool_keeps_the_event_loop_responsive(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """F-02: a blocking tool body must not freeze the async loop."""
+    settings = _settings(tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+    sentinel = object()
+
+    def blocking_call_tool(*args, **kwargs):
+        started.set()
+        release.wait(timeout=5.0)
+        return sentinel
+
+    monkeypatch.setattr(server, "_call_tool", blocking_call_tool)
+    state = server.ServerState(workspace=tmp_path)
+    state.settings = settings  # ensure_started early-returns
+    srv = server._build_server(state)
+    handler: Any = srv._request_handlers["tools/call"].handler
+    ctx = SimpleNamespace(session=object())
+    params = types.CallToolRequestParams(name="get_status", arguments={})
+
+    async def scenario():
+        task = asyncio.create_task(handler(ctx, params))
+        # Wait (off-loop) until the blocking body is actually running.
+        await asyncio.wait_for(asyncio.to_thread(started.wait, 2.0), timeout=3.0)
+        ticks = 0
+        for _ in range(50):
+            await asyncio.sleep(0.005)
+            ticks += 1
+        assert not task.done(), "tool finished before release; test is vacuous"
+        release.set()
+        result = await asyncio.wait_for(task, timeout=3.0)
+        return ticks, result
+
+    ticks, result = asyncio.run(scenario())
+    assert ticks == 50
+    assert result is sentinel
 
 
 def test_a_workspace_pin_skips_the_roots_probe(tmp_path: Path, monkeypatch) -> None:

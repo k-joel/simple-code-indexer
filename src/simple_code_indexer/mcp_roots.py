@@ -92,10 +92,18 @@ async def first_workspace(session: Any) -> Path | None:
     except Exception as exc:  # noqa: BLE001 - timeout/no-back-channel/peer error
         logger.debug("roots/list unavailable: %s", exc)
         return None
-    for root in result.roots:
+    # T-4: first-existing-root wins by design (the client's own ordering);
+    # log the choice and what was skipped at INFO so a wrong-root surprise
+    # is diagnosable from the log alone.
+    for skipped, root in enumerate(result.roots):
         path = _root_path(root.uri)
         if path is not None:
-            logger.debug("roots/list workspace: %s", path)
+            logger.info(
+                "roots/list workspace: %s (%d unusable root(s) skipped)",
+                path,
+                skipped,
+            )
             return path
         logger.debug("ignoring unusable root %r", root.uri)
+    logger.debug("roots/list advertised no usable workspace")
     return None

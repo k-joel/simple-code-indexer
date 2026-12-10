@@ -1,8 +1,5 @@
 from pathlib import Path
 
-import pytest
-
-from simple_code_indexer import server
 from simple_code_indexer.workspace_lock import FileLock, WorkspaceLock
 
 
@@ -59,12 +56,3 @@ def test_the_lock_file_survives_release(tmp_path: Path) -> None:
     lock.release()
 
     assert path.exists()
-
-
-def test_server_refuses_a_second_writer(tmp_path: Path) -> None:
-    first = server._acquire_workspace_lock(tmp_path / "index.db")
-    try:
-        with pytest.raises(SystemExit):
-            server._acquire_workspace_lock(tmp_path / "index.db")
-    finally:
-        first.release()

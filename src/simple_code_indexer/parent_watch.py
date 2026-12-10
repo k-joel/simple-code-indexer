@@ -230,6 +230,37 @@ def _is_trampoline(pid: int) -> bool:
     return "\\scripts\\python" in path.replace("/", "\\").lower()
 
 
+def process_create_time(pid: int) -> float | None:
+    """psutil create_time for `pid` right now, or None when unavailable."""
+    try:
+        return psutil.Process(pid).create_time()
+    except (psutil.Error, OSError):
+        return None
+
+
+def pid_alive(pid: int, create_time: float | None = None) -> bool:
+    """Liveness for a bare pid, optionally pinned to a stored create_time.
+
+    With `create_time`, a recycled pid (same number, different process)
+    reads as dead — the check F-15 needs for daemon.json/writer meta,
+    where no snapshot object survives between calls. Without it, this is
+    the fresh-snapshot check (reused pids read as alive).
+    """
+    if create_time is None:
+        watched = watch_process(pid)
+        if watched is None:
+            return False
+        watched.close()
+        return True
+    try:
+        proc = psutil.Process(pid)
+        if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+            return False
+        return abs(proc.create_time() - create_time) <= 1.0
+    except (psutil.Error, OSError):
+        return False
+
+
 def watch_process(pid: int, name: str = "") -> WatchedProcess | None:
     """Snapshot one process for liveness polling; None when already gone."""
     try:

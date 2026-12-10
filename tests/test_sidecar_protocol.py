@@ -12,27 +12,14 @@ from typing import Any
 
 import pytest
 
-from simple_code_indexer.config import IGNORE_DIRS, Settings, normalize_workspace_path
-from simple_code_indexer.registry import get_registry
+from conftest import make_settings
+from simple_code_indexer.config import Settings, normalize_workspace_path
 from simple_code_indexer.sidecar import paths, protocol
 
 
 def _settings(workspace: Path) -> Settings:
-    registry = get_registry()
-    return Settings(
-        workspace_root=workspace,
-        index_db_path=workspace / ".simple-ci" / "index.db",
-        qdrant_url="http://localhost:6333",
-        qdrant_collection="code_index_test",
-        embed_base_url="http://localhost:1",
-        embed_model="test-model",
-        embed_dim=8,
-        embed_timeout_s=1.0,
-        sweep_seconds=0.0,
-        debounce_ms=100,
-        allowed_exts=registry.extension_allowlist(),
-        allowed_filenames=registry.filename_allowlist(),
-        ignore_dirs=IGNORE_DIRS,
+    return make_settings(
+        workspace, embed_timeout_s=1.0, sweep_seconds=0.0, debounce_ms=100
     )
 
 
