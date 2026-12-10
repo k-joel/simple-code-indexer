@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -627,6 +628,24 @@ def available_port_for_docker(
     return preferred
 
 
+class _StripAuthOnCrossHostRedirect(urllib.request.HTTPRedirectHandler):
+    """Drop `Authorization` when a redirect crosses hosts (F-20).
+
+    CPython's redirect handler strips only content headers; a bearer token
+    attached for huggingface.co would otherwise be forwarded verbatim to
+    the CDN host every redirected download resolves to.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None and (
+            urllib.parse.urlparse(redirected.full_url).hostname
+            != urllib.parse.urlparse(req.full_url).hostname
+        ):
+            redirected.remove_header("Authorization")
+        return redirected
+
+
 def download_model(
     url: str,
     destination: Path,
@@ -644,7 +663,7 @@ def download_model(
     if token:
         headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(url, headers=headers)
-    open_url = opener or urllib.request.urlopen
+    open_url = opener or urllib.request.build_opener(_StripAuthOnCrossHostRedirect).open
     temporary = destination.with_name(destination.name + ".part")
     output(f"Downloading {url}")
     total = 0

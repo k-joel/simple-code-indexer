@@ -8,11 +8,11 @@ from pathlib import Path
 import pytest
 import yaml
 
+from _helpers import FakeRunner as BaseFakeRunner
 from simple_code_indexer.harnesses import Scope
 from simple_code_indexer.setup_wizard import install, uninstall
 from simple_code_indexer.setup_wizard import run as wizard_run
 from simple_code_indexer.setup_wizard.prompts import Prompter
-from simple_code_indexer.setup_wizard.provision import CommandResult, Runner
 
 SERVER = "simple-code-indexer"
 
@@ -36,30 +36,11 @@ class ScriptedPrompter(Prompter):
         return self._yes.pop(0) if self._yes else default
 
 
-class FakeRunner(Runner):
+class FakeRunner(BaseFakeRunner):
+    """Uninstall-shaped defaults over the shared fake (F-31)."""
+
     def __init__(self, *, docker: bool = True) -> None:
-        self.docker = docker
-        self.calls: list[list[str]] = []
-        self.tool_dir: Path | None = None
-
-    def which(self, name: str) -> str | None:
-        if name == "docker" and self.docker:
-            return "/usr/bin/docker"
-        if name == "uv" and self.tool_dir is not None:
-            return "/usr/bin/uv"
-        return None
-
-    def run(self, argv: list[str], *, timeout: float = 15.0, cwd=None) -> CommandResult:
-        self.calls.append(list(argv))
-        if argv[:2] == ["docker", "info"]:
-            return CommandResult(0 if self.docker else 1)
-        if argv[:2] == ["docker", "compose"]:
-            return CommandResult(0)
-        if argv[:3] == ["/usr/bin/uv", "tool", "dir"] and len(argv) == 3:
-            return CommandResult(0, f"{self.tool_dir}\n")
-        if argv[:3] == ["/usr/bin/uv", "tool", "uninstall"]:
-            return CommandResult(0)
-        return CommandResult(1)
+        super().__init__(docker=docker)
 
 
 def _write_config(

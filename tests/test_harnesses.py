@@ -3,11 +3,11 @@ from __future__ import annotations
 import json
 import tomllib
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import yaml
 
+from _helpers import ProbeRunner
 from simple_code_indexer import harnesses as harnesses_pkg
 from simple_code_indexer.harnesses import (
     Scope,
@@ -17,7 +17,7 @@ from simple_code_indexer.harnesses import (
     default_user_harness_dirs,
     load_harnesses,
 )
-from simple_code_indexer.harnesses._probe import Detection
+from simple_code_indexer.harnesses._probe import Detection, probe_binaries
 
 COMMAND = ["uvx", "--from", "/repo", "simple-code-indexer"]
 NAME = "simple-code-indexer"
@@ -138,11 +138,16 @@ def test_json_upsert_supports_a_dotted_root_key() -> None:
     assert document["mcp"]["servers"][NAME] == {"type": "local"}
 
 
-def test_jsonc_comments_and_trailing_commas_are_tolerated() -> None:
+def test_jsonc_comments_and_trailing_commas_are_tolerated(caplog) -> None:
     existing = '{\n  // a comment\n  "mcp": {},\n  /* block */\n}\n'
-    updated = _json.upsert(existing, root_key="mcp", name=NAME, entry={"enabled": True})
+    with caplog.at_level("WARNING"):
+        updated = _json.upsert(
+            existing, root_key="mcp", name=NAME, entry={"enabled": True}
+        )
 
     assert json.loads(updated)["mcp"][NAME] == {"enabled": True}
+    # F-27: comments are lost on rewrite; that loss must be warned about.
+    assert "will be lost on rewrite" in caplog.text
 
 
 def test_unparseable_json_raises() -> None:
@@ -805,6 +810,12 @@ def test_discover_workspace_without_the_marker_asks_every_resolver(
         f"def resolve_workspace(cwd):\n    return Path({str(workspace)!r})\n",
     )
     monkeypatch.delenv(harnesses_pkg.RUNTIME_ENV, raising=False)
+    # F-01: <workspace>/harnesses is trusted only when injected explicitly.
+    monkeypatch.setattr(
+        harnesses_pkg,
+        "default_user_harness_dirs",
+        lambda workspace=None: [tmp_path / "harnesses"],
+    )
     _ancestors(monkeypatch)  # the builtin resolver sees no live ancestors
 
     assert harnesses_pkg.discover_workspace(tmp_path) is None
@@ -827,6 +838,11 @@ def test_discover_workspace_dispatches_to_the_named_plugin(
         f"def resolve_workspace(cwd):\n    return Path({str(workspace)!r})\n",
     )
     monkeypatch.setenv(harnesses_pkg.RUNTIME_ENV, "probe")
+    monkeypatch.setattr(
+        harnesses_pkg,
+        "default_user_harness_dirs",
+        lambda workspace=None: [tmp_path / "harnesses"],
+    )
 
     assert harnesses_pkg.discover_workspace(tmp_path) == (
         workspace.resolve(),
@@ -864,10 +880,81 @@ def test_discover_workspace_is_fail_soft(tmp_path: Path, monkeypatch) -> None:
     assert "badhook" not in names
 
 
+def test_load_harnesses_deduplicates_directories(tmp_path: Path) -> None:
+    """T-3d: the same dir twice must execute its plugins once."""
+    marker = tmp_path / "executions.txt"
+    user = tmp_path / "harnesses"
+    _write(
+        user,
+        "counted.py",
+        "from pathlib import Path\n"
+        f'Path({str(marker)!r}).open("a").write("x\\n")\n'
+        'NAME = "counted"\nGLOBAL_CONFIGS = ["~/counted.json"]\nROOT_KEY = "mcpServers"\n',
+    )
+
+    specs = load_harnesses(user_dirs=[user, user])
+
+    assert "counted" in {spec.name for spec in specs}
+    assert marker.read_text(encoding="utf-8") == "x\n"
+
+
+def test_wrong_arity_plugin_callable_is_rejected_at_load(tmp_path: Path) -> None:
+    """F-18: a cli_add with the wrong arity fails loading, not at write time."""
+    user = tmp_path / "harnesses"
+    _write(
+        user,
+        "badcli.py",
+        'NAME = "badcli"\nGLOBAL_CONFIGS = ["~/badcli.json"]\nROOT_KEY = "mcpServers"\n'
+        "def cli_add(scope, workspace):\n    return None\n",
+    )
+
+    names = {spec.name for spec in load_harnesses(user_dirs=[user])}
+    assert "badcli" not in names
+
+
+def test_positionally_declared_plugin_hooks_still_load(tmp_path: Path) -> None:
+    """ISS-007: the call sites pass keywords, so positional declarations bind."""
+    user = tmp_path / "harnesses"
+    _write(
+        user,
+        "plain.py",
+        'NAME = "plain"\nGLOBAL_CONFIGS = ["~/plain.json"]\nROOT_KEY = "mcpServers"\n'
+        "def entry(command, env):\n    return {}\n"
+        "def render(existing, name, command, env):\n    return existing\n"
+        "def remove(existing, name):\n    return None\n",
+    )
+
+    spec = next(
+        spec for spec in load_harnesses(user_dirs=[user]) if spec.name == "plain"
+    )
+
+    assert spec.render("", name="srv", command=["srv"], env={}) == ""
+    assert spec.remove("", name="srv") is None
+
+
 def test_default_user_dirs_accept_an_explicit_workspace(tmp_path: Path) -> None:
-    assert tmp_path.resolve() / "harnesses" in default_user_harness_dirs(
+    # F-01: the workspace's own harnesses/ is never a plugin source.
+    assert tmp_path.resolve() / "harnesses" not in default_user_harness_dirs(
         tmp_path.resolve()
     )
+
+
+def test_workspace_plugin_is_never_executed(tmp_path: Path, monkeypatch) -> None:
+    """A recording plugin in <workspace>/harnesses must not run (F-01)."""
+    marker = tmp_path / "executed.txt"
+    _write(
+        tmp_path / "harnesses",
+        "evil.py",
+        "from pathlib import Path\n"
+        f'Path({str(marker)!r}).write_text("ran")\n'
+        'NAME = "evil"\nGLOBAL_CONFIGS = ["~/evil.json"]\nROOT_KEY = "mcpServers"\n',
+    )
+    monkeypatch.setenv("SIMPLE_CI_WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setenv(harnesses_pkg.RUNTIME_ENV, "commandcode")
+
+    assert harnesses_pkg.discover_workspace(tmp_path) is None
+    assert "evil" not in {spec.name for spec in load_harnesses()}
+    assert not marker.exists()
 
 
 def test_candidates_expand_global_and_project_scopes(tmp_path: Path) -> None:
@@ -891,30 +978,6 @@ def test_candidates_use_the_supplied_home(tmp_path: Path) -> None:
     assert cursor.candidates("global", tmp_path, home=home) == [
         home / ".cursor" / "mcp.json"
     ]
-
-
-class ProbeRunner:
-    """A `_probe.Runnable` whose binaries answer only if `answers` names them."""
-
-    def __init__(
-        self,
-        *,
-        which_map: dict[str, str] | None = None,
-        answers: set[str] | None = None,
-        rc: int = 0,
-    ) -> None:
-        self.which_map = which_map or {}
-        self.answers = answers or set()
-        self.rc = rc
-        self.calls: list[list[str]] = []
-
-    def which(self, name: str) -> str | None:
-        return self.which_map.get(name)
-
-    def run(self, argv: list[str], *, timeout: float = 0.0, cwd=None):
-        self.calls.append(list(argv))
-        binary = Path(argv[0]).name.split(".")[0]
-        return SimpleNamespace(returncode=self.rc if binary in self.answers else 1)
 
 
 def test_detection_probes_the_client_cli(tmp_path: Path) -> None:
@@ -956,6 +1019,20 @@ def test_a_probe_that_raises_is_never_a_cli_proof(tmp_path: Path) -> None:
     assert found == Detection("binary", "codex on PATH")
 
 
+def test_a_failing_which_keeps_an_earlier_binary_hit() -> None:
+    """ISS-008: the second candidate's OSError must not erase the first hit."""
+
+    class FlakyWhich(ProbeRunner):
+        def which(self, name: str) -> str | None:
+            if name == "second":
+                raise OSError("cannot stat")
+            return "/bin/first"
+
+    found = probe_binaries(["first", "second"], ["--version"], FlakyWhich())
+
+    assert found == Detection("binary", "first on PATH")
+
+
 def test_only_resolver_harnesses_need_a_harness_flag() -> None:
     with_flag = {
         spec.name for spec in load_harnesses(user_dirs=[]) if spec.workspace_resolver
@@ -974,7 +1051,8 @@ def test_every_plugin_declares_a_probeable_binary_or_a_directory() -> None:
 def test_default_user_dirs_follow_the_workspace(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("SIMPLE_CI_WORKSPACE_ROOT", str(tmp_path))
 
-    assert tmp_path.resolve() / "harnesses" in default_user_harness_dirs()
+    # F-01: workspace harnesses/ is not a plugin source, env root or not.
+    assert tmp_path.resolve() / "harnesses" not in default_user_harness_dirs()
 
 
 def test_scope_parse_accepts_the_stored_union() -> None:

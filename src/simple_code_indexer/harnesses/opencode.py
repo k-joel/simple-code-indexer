@@ -71,8 +71,6 @@ def cli_add(
         argv.append("--global")
     elif scope != "project":
         return None
-    for key, value in (entry.get("environment") or {}).items():
-        argv += ["--env", f"{key}={value}"]
     argv += [name, "--", *command]
     return argv
 

@@ -4,42 +4,22 @@ from pathlib import Path
 
 import pytest
 
+from _helpers import FakeRunner as BaseFakeRunner
 from simple_code_indexer.errors import ConfigError
 from simple_code_indexer.setup_wizard import install
-from simple_code_indexer.setup_wizard.provision import CommandResult, Runner
+from simple_code_indexer.setup_wizard.provision import CommandResult
 
 
-class FakeRunner(Runner):
+class FakeRunner(BaseFakeRunner):
+    """Install-shaped defaults over the shared fake (F-31)."""
+
     def __init__(self, *, uv: str | None = "/uv") -> None:
-        self.uv = uv
-        self.calls: list[list[str]] = []
-        self.tool_dir = "/tools"
-        self.tool_bin = "/tools/bin"
-        self.result = CommandResult(0)
-        self.responses: dict[tuple[str, ...], CommandResult] = {}
-        self.creates_tool_env = False
-        self.console_calls: list[list[str]] = []
-        self.console_rc = 0
-
-    def which(self, name: str) -> str | None:
-        return self.uv if name == "uv" else None
-
-    def run_console(self, argv: list[str], *, timeout: float = 900.0) -> int:
-        self.console_calls.append(list(argv))
-        return self.console_rc
-
-    def run(self, argv: list[str], *, timeout: float = 15.0, cwd=None) -> CommandResult:
-        self.calls.append(list(argv))
-        for key, result in self.responses.items():
-            if tuple(argv[: len(key)]) == key:
-                return result
-        if argv[1:4] == ["tool", "dir", "--bin"]:
-            return CommandResult(0, self.tool_bin + "\n")
-        if argv[1:3] == ["tool", "dir"]:
-            return CommandResult(0, self.tool_dir + "\n")
-        if argv[1:3] == ["tool", "install"] and self.creates_tool_env:
-            (Path(self.tool_dir) / install.TOOL_NAME).mkdir(parents=True, exist_ok=True)
-        return self.result
+        super().__init__(
+            uv=uv,
+            tool_dir="/tools",
+            tool_bin="/tools/bin",
+            default=CommandResult(0),
+        )
 
 
 def test_ensure_uv_returns_an_existing_uv() -> None:
@@ -64,6 +44,8 @@ def test_ensure_uv_installs_when_missing() -> None:
 
     assert install.ensure_uv(runner, output=messages.append) == "/uv"
     assert runner.console_calls and "astral.sh" in " ".join(runner.console_calls[0])
+    # T-4: the bootstrap script is version-pinned, never the floating latest.
+    assert install.UV_INSTALL_VERSION in " ".join(runner.console_calls[0])
     assert any("installing" in message for message in messages)
 
 

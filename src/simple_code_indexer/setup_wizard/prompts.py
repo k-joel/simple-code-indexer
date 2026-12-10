@@ -51,6 +51,14 @@ def _resolve_harness_answer(
     return sorted(int(item) for item in chosen if isinstance(item, int))
 
 
+def _stdin_isatty() -> bool:
+    """True when a hidden-echo prompt can actually reach a terminal (ISS-009)."""
+    try:
+        return sys.stdin is not None and sys.stdin.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
 class Prompter:
     def __init__(
         self,
@@ -58,10 +66,12 @@ class Prompter:
         output_fn: Callable[[str], None] = print,
         *,
         interactive: bool | None = None,
+        secret_input_fn: Callable[[str], str] | None = None,
     ) -> None:
         self._input = input_fn
         self._output = output_fn
         self._interactive = interactive
+        self._secret_input = secret_input_fn
 
     @property
     def interactive(self) -> bool:
@@ -326,8 +336,20 @@ class Prompter:
                 secret=secret,
             )
         suffix = f" [{default}]" if default else ""
+        # F-20: secret answers must not echo in the non-TTY fallback either.
+        # `getpass` is only safe at a real terminal — under a pipe it blocks or
+        # reads the wrong stream, so a scripted run keeps its injected reader
+        # (ISS-009).
+        if secret:
+            reader = self._secret_input
+            if reader is None:
+                import getpass
+
+                reader = getpass.getpass if _stdin_isatty() else self._input
+        else:
+            reader = self._input
         while True:
-            answer = self._input(f"{question}{suffix}: ").strip()
+            answer = reader(f"{question}{suffix}: ").strip()
             if answer:
                 return answer
             if default is not None:

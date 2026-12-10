@@ -1,10 +1,19 @@
-"""JSON/JSONC merge helper: update one server entry, preserve everything else."""
+"""JSON/JSONC merge helper: update one server entry in the document.
+
+The whole document is re-serialised: comments, formatting, and duplicate
+keys are **not** preserved (the writer keeps a timestamped backup). A
+warning is logged when the existing text contains comments or trailing
+commas that the rewrite will drop. Span-based splicing is deferred (T-3).
+"""
 
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 _TRAILING_COMMA = re.compile(r",(\s*[}\]])")
 
@@ -34,6 +43,7 @@ def upsert(existing: str, *, root_key: str, name: str, entry: dict[str, Any]) ->
     `root_key` may be a dotted path (OpenCode stores servers under
     `mcp.servers.<name>`).
     """
+    _warn_if_lossy(existing)
     document = parse(existing)
     servers = _resolve_root(document, root_key)
     servers[name] = entry
@@ -57,6 +67,7 @@ def remove(existing: str, *, root_key: str, name: str) -> str | None:
         node = child
     if name not in node:
         return None
+    _warn_if_lossy(existing)
     del node[name]
     for parent, key in reversed(chain):
         child = parent.get(key)
@@ -65,6 +76,15 @@ def remove(existing: str, *, root_key: str, name: str) -> str | None:
     if not document:
         return ""
     return json.dumps(document, indent=2, ensure_ascii=False) + "\n"
+
+
+def _warn_if_lossy(existing: str) -> None:
+    """Warn when a rewrite will drop comments/trailing commas (F-27)."""
+    if existing and _strip_jsonc(existing) != existing:
+        logger.warning(
+            "JSONC file contains comments or trailing commas that will be "
+            "lost on rewrite (a backup is kept by the writer)"
+        )
 
 
 def _resolve_root(document: dict[str, Any], root_key: str) -> dict[str, Any]:

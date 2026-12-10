@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
 from typing import Any
 
@@ -127,6 +128,42 @@ def test_non_interactive_fallback_uses_input() -> None:
     assert prompter.ask_yes_no("sure?") is True
     assert prompter.ask_text("name") == "value"
     assert any("1. a" in line for line in output)
+
+
+def test_non_interactive_secret_uses_getpass_not_echoing_input() -> None:
+    """F-20: secret fallback reads via the secret reader, never input()."""
+    seen: list[str] = []
+
+    def secret_reader(prompt: str) -> str:
+        seen.append(prompt)
+        return "s3cr3t"
+
+    def echoing_input(prompt: str) -> str:  # pragma: no cover - must not run
+        raise AssertionError("secret read through echoing input()")
+
+    prompter = Prompter(
+        input_fn=echoing_input,
+        output_fn=lambda _msg: None,
+        interactive=False,
+        secret_input_fn=secret_reader,
+    )
+
+    assert prompter.ask_text("api key", secret=True) == "s3cr3t"
+    assert seen == ["api key: "]
+
+
+def test_a_secret_prompt_off_a_terminal_uses_the_injected_reader(monkeypatch) -> None:
+    """ISS-009: getpass blocks under a pipe, so a scripted run keeps input_fn."""
+    prompts = sys.modules["simple_code_indexer.setup_wizard.prompts"]
+    monkeypatch.setattr(prompts, "_stdin_isatty", lambda: False)
+    answers = iter(["s3cr3t"])
+
+    def _input(_prompt: str) -> str:
+        return next(answers)
+
+    prompter = Prompter(input_fn=_input, output_fn=lambda _m: None, interactive=False)
+
+    assert prompter.ask_text("api key", secret=True) == "s3cr3t"
 
 
 def test_no_tui_env_disables_interactive(monkeypatch) -> None:

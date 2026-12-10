@@ -122,12 +122,17 @@ class Uninstaller:
         docker_dir = provision.global_dir(self.home) / provision.GLOBAL_DOCKER_DIRNAME
         model_dir = provision.model_dir(self.home)
 
+        # T-3d: load plugins once for both the plan and the removal.
+        specs_by_name = (
+            {spec.name: spec for spec in load_harnesses()} if record.harnesses else {}
+        )
         plan = self._plan(
             config_path=config_path,
             compose_file=compose_file,
             docker_dir=docker_dir,
             model_dir=model_dir,
             record=record,
+            specs=specs_by_name,
         )
         if not plan:
             self.prompts.say("Nothing to remove.")
@@ -144,7 +149,7 @@ class Uninstaller:
             self.prompts.say("Cancelled.")
             return 0
 
-        harness_failures = self._remove_harnesses(record)
+        harness_failures = self._remove_harnesses(record, specs_by_name)
         self._compose_down(compose_file)
         self._remove_tool_env()
         if harness_failures:
@@ -182,9 +187,10 @@ class Uninstaller:
         docker_dir: Path,
         model_dir: Path,
         record: InstallRecord,
+        specs: dict[str, HarnessSpec] | None = None,
     ) -> list[str]:
         plan: list[str] = []
-        specs = {spec.name: spec for spec in load_harnesses()}
+        specs = specs if specs is not None else {s.name: s for s in load_harnesses()}
         for item in record.harnesses:
             spec = specs.get(item.name)
             if spec is None:
@@ -228,10 +234,16 @@ class Uninstaller:
                     paths.append(target)
         return paths
 
-    def _remove_harnesses(self, record: InstallRecord) -> int:
+    def _remove_harnesses(
+        self, record: InstallRecord, specs_by_name: dict[str, HarnessSpec] | None = None
+    ) -> int:
         """Remove the recorded entries; returns how many edits failed."""
         failures = 0
-        specs = {spec.name: spec for spec in load_harnesses()}
+        specs = (
+            specs_by_name
+            if specs_by_name is not None
+            else {s.name: s for s in load_harnesses()}
+        )
         for item in record.harnesses:
             spec = specs.get(item.name)
             if spec is None:

@@ -34,6 +34,13 @@ from simple_code_indexer.setup_wizard.provision import CommandResult, Runner
 TOOL_NAME = "simple-code-indexer"
 TOOL_TIMEOUT_S = 900.0
 
+# T-4: the bootstrap installer is version-pinned (astral.sh redirects
+# /uv/<version>/install.sh to that release's immutable asset), never the
+# floating latest script. Bump with the uv version the lockfile targets.
+UV_INSTALL_VERSION = "0.12.23"
+UV_INSTALL_URL_SH = f"https://astral.sh/uv/{UV_INSTALL_VERSION}/install.sh"
+UV_INSTALL_URL_PS1 = f"https://astral.sh/uv/{UV_INSTALL_VERSION}/install.ps1"
+
 # Interpreter launched by harness entries. `-m` rather than the console-script
 # shim: on Windows pythonw.exe is windowless, so a GUI harness does not get a
 # console window for the whole session.
@@ -239,17 +246,18 @@ def ensure_uv(runner: Runner, *, output) -> str | None:
     found = runner.which("uv")
     if found is not None:
         return found
-    output("uv was not found; installing it from astral.sh ...")
+    url = UV_INSTALL_URL_PS1 if sys.platform == "win32" else UV_INSTALL_URL_SH
+    output(f"uv was not found; installing uv {UV_INSTALL_VERSION} from {url} ...")
     if sys.platform == "win32":
         command = [
             "powershell",
             "-ExecutionPolicy",
             "ByPass",
             "-c",
-            "irm https://astral.sh/uv/install.ps1 | iex",
+            f"irm {url} | iex",
         ]
     else:
-        command = ["sh", "-c", "curl -LsSf https://astral.sh/uv/install.sh | sh"]
+        command = ["sh", "-c", f"curl -LsSf {url} | sh"]
     if runner.run_console(command, timeout=TOOL_TIMEOUT_S) != 0:
         output(
             "The uv installer failed. Install uv manually: https://docs.astral.sh/uv/"

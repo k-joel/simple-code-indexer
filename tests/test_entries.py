@@ -10,47 +10,18 @@ from pathlib import Path
 
 import pytest
 
+from _helpers import FakeRunner
 from simple_code_indexer.harnesses import Scope, load_harnesses
 from simple_code_indexer.setup_wizard import entries
-from simple_code_indexer.setup_wizard.provision import CommandResult, Runner
+from simple_code_indexer.setup_wizard.provision import CommandResult
 
 SERVER = "simple-code-indexer"
 
 
-class RecordingRunner(Runner):
-    """A runner that reports only the binaries a test allows and records argv."""
-
-    def __init__(
-        self,
-        *,
-        on_path: dict[str, str] | None = None,
-        results: dict[tuple[str, ...], CommandResult] | None = None,
-        writes: dict[Path, dict[str, object]] | None = None,
-    ) -> None:
-        self.on_path = on_path or {}
-        self.results = results or {}
-        self.writes = writes or {}
-        self.calls: list[tuple[list[str], Path | None]] = []
-
-    def which(self, name: str) -> str | None:
-        return self.on_path.get(name)
-
-    def run(
-        self,
-        argv: list[str],
-        *,
-        timeout: float = 15.0,
-        cwd: Path | None = None,
-    ) -> CommandResult:
-        self.calls.append((list(argv), cwd))
-        # Stand in for a client that writes its own config file.
-        for target, document in self.writes.items():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(json.dumps(document), encoding="utf-8")
-        for prefix, result in self.results.items():
-            if tuple(argv[: len(prefix)]) == prefix:
-                return result
-        return CommandResult(0)
+def _runner(**kwargs: object) -> FakeRunner:
+    """Entries runner: CLI writes succeed by default (the writes are asserted)."""
+    kwargs.setdefault("default", CommandResult(0))
+    return FakeRunner(**kwargs)  # type: ignore[arg-type]
 
 
 def _spec(name: str):
@@ -77,7 +48,7 @@ def test_the_cli_writes_the_entry_when_it_is_on_path(tmp_path: Path) -> None:
     home = tmp_path / "home"
     home.mkdir()
     said, say = _messages()
-    runner = RecordingRunner(on_path={"cursor": "/usr/bin/cursor"})
+    runner = _runner(on_path={"cursor": "/usr/bin/cursor"})
     target = workspace / ".cursor" / "mcp.json"
     command = _command(tmp_path)
 
@@ -113,7 +84,7 @@ def test_the_cli_writes_the_entry_when_it_is_on_path(tmp_path: Path) -> None:
     )
 
     assert outcome.kind == entries.VIA_CLI
-    assert runner.calls and runner.calls[0][1] == workspace
+    assert runner.calls and runner.call_cwds[0] == workspace
     assert outcome.detail.startswith("added with cursor mcp add")
     assert said == []
 
@@ -124,7 +95,7 @@ def test_a_missing_cli_merges_the_config_instead(tmp_path: Path) -> None:
     home = tmp_path / "home"
     home.mkdir()
     _said, say = _messages()
-    runner = RecordingRunner()
+    runner = _runner()
     spec = _spec("cursor")
     target = workspace / ".cursor" / "mcp.json"
 
@@ -157,7 +128,7 @@ def test_a_failing_cli_falls_back_and_says_why(tmp_path: Path) -> None:
     home = tmp_path / "home"
     home.mkdir()
     said, say = _messages()
-    runner = RecordingRunner(
+    runner = _runner(
         on_path={"claude": "/usr/bin/claude"},
         results={("/usr/bin/claude",): CommandResult(2, "", "not logged in")},
     )
@@ -182,7 +153,7 @@ def test_a_failing_cli_falls_back_and_says_why(tmp_path: Path) -> None:
     assert any("not logged in" in message for message in said)
     assert target.is_file()
     # The CLI is run at the path `which` resolved, not the bare name.
-    assert runner.calls and runner.calls[0][0][0] == "/usr/bin/claude"
+    assert runner.calls and runner.calls[0][0] == "/usr/bin/claude"
 
 
 def test_a_dry_run_writes_nothing_and_shows_the_pin(tmp_path: Path) -> None:
@@ -191,7 +162,7 @@ def test_a_dry_run_writes_nothing_and_shows_the_pin(tmp_path: Path) -> None:
     home = tmp_path / "home"
     home.mkdir()
     _said, say = _messages()
-    runner = RecordingRunner()
+    runner = _runner()
     target = workspace / ".cursor" / "mcp.json"
 
     outcome = entries.install_entry(
@@ -222,7 +193,7 @@ def test_a_client_without_project_support_writes_its_global_entry(
     home = tmp_path / "home"
     home.mkdir()
     _said, say = _messages()
-    runner = RecordingRunner()
+    runner = _runner()
 
     outcome = entries.install_entry(
         _spec("goose"),
@@ -269,6 +240,105 @@ def test_verify_requires_a_pin_on_a_project_entry(tmp_path: Path) -> None:
     assert "pinned" in (
         entries.verify(spec, path, Scope.GLOBAL, SERVER, workspace) or ""
     )
+
+
+def test_verify_requires_the_pin_to_equal_the_requested_workspace(
+    tmp_path: Path,
+) -> None:
+    """F-28: a pin to some *other* workspace is not a pin to this one."""
+    workspace = tmp_path / "project"
+    other = tmp_path / "other"
+    workspace.mkdir()
+    other.mkdir()
+    spec = _spec("cursor")
+    path = workspace / ".cursor" / "mcp.json"
+    path.parent.mkdir(parents=True)
+    command = _command(tmp_path)
+    path.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    SERVER: {
+                        "command": command[0],
+                        "args": [*command[1:], "--workspace", str(other)],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert "not pinned" in (
+        entries.verify(spec, path, Scope.PROJECT, SERVER, workspace) or ""
+    )
+
+
+def test_cli_binaries_fallback_picks_the_declared_alternate(tmp_path: Path) -> None:
+    """F-28: `opencode` missing but `opencode-cli` present => CLI route runs it."""
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    _said, say = _messages()
+    command = _command(tmp_path)
+    target = home / ".config" / "opencode" / "opencode.json"
+    runner = _runner(on_path={"opencode-cli": "/bin/opencode-cli"})
+    runner.writes[target] = {
+        "mcp.servers": {
+            SERVER: {"type": "local", "command": command, "codemode": False}
+        }
+    }
+
+    outcome = entries.install_entry(
+        _spec("opencode"),
+        scope=Scope.GLOBAL,
+        workspace=workspace,
+        home=home,
+        server_name=SERVER,
+        command=command,
+        env={},
+        runner=runner,
+        dry_run=False,
+        say=say,
+    )
+
+    assert outcome.kind == entries.VIA_CLI
+    assert runner.calls[0][0] == "/bin/opencode-cli"
+
+
+def test_fresh_cursor_install_takes_the_cli_route(tmp_path: Path) -> None:
+    """F-19: target=None lets Cursor's CLI write its profile settings file."""
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    _said, say = _messages()
+    command = _command(tmp_path)
+    spec = _spec("cursor")
+    cli_path = entries.cli_target(spec, Scope.GLOBAL, workspace, home)
+    assert cli_path is not None
+    runner = _runner(on_path={"cursor": "/bin/cursor"})
+    runner.writes[cli_path] = {
+        "mcp.servers": {SERVER: {"command": command[0], "args": command[1:]}}
+    }
+
+    outcome = entries.install_entry(
+        spec,
+        scope=Scope.GLOBAL,
+        workspace=workspace,
+        home=home,
+        server_name=SERVER,
+        command=command,
+        env={},
+        runner=runner,
+        dry_run=False,
+        say=say,
+        target=None,
+    )
+
+    assert outcome.kind == entries.VIA_CLI
+    assert outcome.path == cli_path
+    assert outcome.path != home / ".cursor" / "mcp.json"
 
 
 def test_verify_reports_a_missing_entry(tmp_path: Path) -> None:
@@ -333,7 +403,7 @@ def test_verify_flags_an_entry_that_carries_env(tmp_path: Path) -> None:
         server_name=SERVER,
         command=_command(tmp_path),
         env={"SIMPLE_CI_HARNESS": "cursor"},
-        runner=RecordingRunner(),
+        runner=_runner(),
         dry_run=False,
         say=lambda _message: None,
     )
@@ -379,7 +449,7 @@ def test_remove_uses_the_recorded_file(tmp_path: Path) -> None:
         workspace=workspace,
         home=home,
         server_name=SERVER,
-        runner=RecordingRunner(),
+        runner=_runner(),
         dry_run=False,
         say=say,
         target=target,
@@ -419,7 +489,7 @@ def test_removing_an_absent_entry_is_not_an_error(tmp_path: Path) -> None:
         workspace=workspace,
         home=tmp_path / "home",
         server_name=SERVER,
-        runner=RecordingRunner(),
+        runner=_runner(),
         dry_run=False,
         say=say,
     )
@@ -441,7 +511,7 @@ def test_a_cli_that_writes_elsewhere_is_recorded_at_its_own_file(
     home.mkdir()
     settings = home / "AppData" / "Roaming" / "Cursor" / "User" / "settings.json"
     _said, say = _messages()
-    runner = RecordingRunner(on_path={"cursor": "/usr/bin/cursor"})
+    runner = _runner(on_path={"cursor": "/usr/bin/cursor"})
     runner.writes[settings] = {
         "mcp": {"servers": {SERVER: {"command": "x", "args": ["serve"]}}}
     }
@@ -480,7 +550,7 @@ def test_a_recorded_target_elsewhere_disables_the_cli(tmp_path: Path) -> None:
     recorded = home / ".cursor" / "mcp.json"
     recorded.parent.mkdir(parents=True)
     recorded.write_text('{"mcpServers": {}}', encoding="utf-8")
-    runner = RecordingRunner(on_path={"cursor": "/usr/bin/cursor"})
+    runner = _runner(on_path={"cursor": "/usr/bin/cursor"})
 
     outcome = entries.install_entry(
         _spec("cursor"),
@@ -511,7 +581,7 @@ def test_a_dry_run_never_touches_the_cli_target(tmp_path: Path) -> None:
     home.mkdir()
     _said, say = _messages()
     settings = home / "AppData" / "Roaming" / "Cursor" / "User" / "settings.json"
-    runner = RecordingRunner(on_path={"cursor": "/usr/bin/cursor"})
+    runner = _runner(on_path={"cursor": "/usr/bin/cursor"})
 
     outcome = entries.install_entry(
         _spec("cursor"),
@@ -606,7 +676,7 @@ def test_remove_everywhere_strips_the_cli_written_entry(tmp_path: Path) -> None:
         workspace=workspace,
         home=home,
         server_name=SERVER,
-        runner=RecordingRunner(),
+        runner=_runner(),
         dry_run=False,
         say=say,
     )

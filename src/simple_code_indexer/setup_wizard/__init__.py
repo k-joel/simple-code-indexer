@@ -9,7 +9,7 @@ installed copy under the per-user app directory is what harnesses launch.
 
 from __future__ import annotations
 
-import argparse
+import math
 import sys
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
@@ -31,6 +31,7 @@ from simple_code_indexer.harnesses import (
 )
 from simple_code_indexer.setup_wizard import (
     catalog,
+    cli,
     entries,
     gitignore,
     gpu,
@@ -44,7 +45,7 @@ from simple_code_indexer.setup_wizard.prereqs import gpu_runtime_hint, install_d
 from simple_code_indexer.setup_wizard.prompts import Prompter
 
 SERVER_NAME = "simple-code-indexer"
-LIST_HARNESSES = "__list_harnesses__"
+LIST_HARNESSES = cli.LIST_HARNESSES
 """`--harnesses` const: print the detection table and exit, writing nothing."""
 DEFAULT_EMBED_URL = "http://localhost:8080"
 DEFAULT_EMBED_MODEL = "embeddinggemma-2"
@@ -58,10 +59,40 @@ class SetupAborted(Exception):
 
 
 @dataclass(frozen=True, slots=True)
+class EmbeddingChoice:
+    """One embedding configuration collected by a wizard step (F-18).
+
+    Replaces the mutated `dict[str, Any]` phase results: producers return
+    this, `_provision_embedding` rewrites fields with `dataclasses.replace`,
+    and `_write_global_config`/`_summary` read attributes — a typo'd key is
+    now a type error, not a runtime `KeyError`.
+    """
+
+    base_url: str
+    model: str
+    dim: int
+    api_key: str | None = None
+    query_prefix: str | None = None
+    document_prefix: str | None = None
+    service: dict[str, Any] | None = None
+    model_key: str | None = None
+    model_file: str | None = None
+    gpu: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class QdrantChoice:
+    """Qdrant settings collected by a wizard step (F-18)."""
+
+    url: str
+    service: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ExistingSetup:
-    embedding: dict[str, Any]
+    embedding: EmbeddingChoice
     backend: str
-    qdrant: dict[str, Any] | None
+    qdrant: QdrantChoice | None
     sweep_seconds: float
 
 
@@ -118,10 +149,17 @@ def _detection_table(specs: list[HarnessSpec], home: Path, runner: object) -> li
     for spec in specs:
         found = spec.detection(home, runner)  # type: ignore[arg-type]
         state = f"{found.state}: {found.detail}" if found else "-"
-        scope = "global" if not spec.local_configs else "global + project"
+        # F-29: a local-only plugin has no global_configs[0] to index.
+        config_label = str(spec.global_configs[0]) if spec.global_configs else "-"
+        if spec.global_configs and spec.local_configs:
+            scope = "global + project"
+        elif spec.global_configs:
+            scope = "global"
+        else:
+            scope = "project"
         rows.append(
             f"{spec.name:16} {spec.label[:22]:22} {state[:32]:32} "
-            f"{spec.global_configs[0]} ({scope})"
+            f"{config_label} ({scope})"
         )
     return rows
 
@@ -174,7 +212,46 @@ class Wizard:
         sweep_seconds: float | None = None,
         harness_scope: str | None = None,
         gitignore: bool | None = None,
+        options: cli.SetupOptions | None = None,
     ) -> None:
+        if options is not None:
+            # T-2a: CLI-parsed options fill every unset kwarg; an explicit
+            # constructor argument always wins over the parsed one.
+            dry_run = dry_run or options.dry_run
+            assume_yes = assume_yes or options.assume_yes
+            editable = editable and not options.wheel
+            config_path = (
+                config_path if config_path is not None else options.config_path
+            )
+            repo_root = repo_root if repo_root is not None else options.repo_root
+            model_url = model_url if model_url is not None else options.model_url
+            model = model if model is not None else options.model
+            gpu_backend = (
+                gpu_backend if gpu_backend is not None else options.gpu_backend
+            )
+            config_mode = (
+                config_mode if config_mode is not None else options.config_mode
+            )
+            vector_store = (
+                vector_store if vector_store is not None else options.vector_store
+            )
+            container = container if container is not None else options.container
+            embedding_url = (
+                embedding_url if embedding_url is not None else options.embedding_url
+            )
+            embedding_model = (
+                embedding_model
+                if embedding_model is not None
+                else options.embedding_model
+            )
+            harnesses = harnesses if harnesses is not None else options.harnesses
+            sweep_seconds = (
+                sweep_seconds if sweep_seconds is not None else options.sweep_seconds
+            )
+            harness_scope = (
+                harness_scope if harness_scope is not None else options.harness_scope
+            )
+            gitignore = gitignore if gitignore is not None else options.gitignore
         self.cwd = (cwd or Path.cwd()).resolve()
         self.home = (home or Path.home()).resolve()
         self.repo_root = repo_root.resolve() if repo_root is not None else None
@@ -286,17 +363,6 @@ class Wizard:
             allow_empty=allow_empty,
             secret=secret,
         )
-
-    def _ask_multi(
-        self,
-        question: str,
-        options: list[str],
-        *,
-        default: list[int],
-    ) -> list[int]:
-        if self.assume_yes:
-            return list(default)
-        return self.prompts.ask_multi(question, options, default=default)
 
     def _ask_harness_multi(
         self,
@@ -438,28 +504,31 @@ class Wizard:
         if choice == 1:
             return None
         default_query, default_document = model_prompts.defaults_for_model(model)
-        result: dict[str, Any] = {
-            "base_url": base_url.rstrip("/"),
-            "model": model,
-            "dim": dim,
-            "api_key": api_key or None,
-            "query_prefix": _stored_prompt(embedding, "query_prefix", default_query),
-            "document_prefix": _stored_prompt(
+        result = EmbeddingChoice(
+            base_url=base_url.rstrip("/"),
+            model=model,
+            dim=dim,
+            api_key=api_key or None,
+            query_prefix=_stored_prompt(embedding, "query_prefix", default_query),
+            document_prefix=_stored_prompt(
                 embedding, "document_prefix", default_document
             ),
-            "service": dict(service_raw) if service_raw else None,
-            "model_key": configfile.get_str(setup, "model_key", where="setup"),
-            "model_file": configfile.get_str(setup, "model_file", where="setup"),
-            "gpu": configfile.get_str(setup, "gpu", where="setup"),
-        }
-        qdrant_value: dict[str, Any] | None = None
+            service=dict(service_raw) if service_raw else None,
+            model_key=configfile.get_str(setup, "model_key", where="setup"),
+            model_file=configfile.get_str(setup, "model_file", where="setup"),
+            gpu=configfile.get_str(setup, "gpu", where="setup"),
+        )
+        qdrant_value: QdrantChoice | None = None
         if backend == "qdrant":
-            qdrant_value = dict(qdrant_raw)
-            qdrant_value.setdefault("url", "http://localhost:6333")
+            raw_service = qdrant_raw.get("service")
+            qdrant_value = QdrantChoice(
+                url=str(qdrant_raw.get("url") or "http://localhost:6333"),
+                service=dict(raw_service) if isinstance(raw_service, dict) else None,
+            )
         if self.dry_run:
             self.prompts.say(f"Would reuse {base_url} ({model}).")
             return ExistingSetup(result, backend, qdrant_value, sweep_seconds)
-        probed = probe.embedding_dim(self.http, base_url, model, result["api_key"])
+        probed = probe.embedding_dim(self.http, base_url, model, result.api_key)
         if probed is None and service_raw.get("container"):
             container = provision.container_name_for(
                 self.runner,
@@ -476,18 +545,20 @@ class Wizard:
                     f"Container {service_raw['container']} was renamed to "
                     f"{container}; updating the config."
                 )
-                result["service"] = {**service_raw, "container": container}
+                result = replace(
+                    result, service={**service_raw, "container": container}
+                )
             self.prompts.say(f"{base_url} is not answering; starting {container}.")
             provision.start_container(self.runner, container)
             provision.wait_until(
                 lambda: (
-                    probe.embedding_dim(self.http, base_url, model, result["api_key"])
+                    probe.embedding_dim(self.http, base_url, model, result.api_key)
                     is not None
                 ),
                 timeout=DEFAULT_STARTUP_TIMEOUT_S,
                 output=self.prompts.say,
             )
-            probed = probe.embedding_dim(self.http, base_url, model, result["api_key"])
+            probed = probe.embedding_dim(self.http, base_url, model, result.api_key)
         if probed is None:
             if not self._ask_yes_no(
                 f"{base_url} did not answer. Continue with these settings anyway?",
@@ -495,16 +566,16 @@ class Wizard:
             ):
                 return None
             self.prompts.say("Keeping the settings; the server retries when it starts.")
-            if result["dim"] <= 0:
-                result["dim"] = DEFAULT_EMBED_DIM
+            if result.dim <= 0:
+                result = replace(result, dim=DEFAULT_EMBED_DIM)
         else:
-            result["dim"] = probed
+            result = replace(result, dim=probed)
             self.prompts.say(f"Reusing the global embedding setup at {base_url}.")
         return ExistingSetup(result, backend, qdrant_value, sweep_seconds)
 
     # -- embedding -------------------------------------------------------
 
-    def _step_embedding(self) -> dict[str, Any]:
+    def _step_embedding(self) -> EmbeddingChoice:
         if self.embedding_url is not None:
             return self._embedding_from_url(self.embedding_url)
         if self.container is not None:
@@ -549,7 +620,7 @@ class Wizard:
         )
         return options[index]
 
-    def _embedding_from_container_menu(self) -> dict[str, Any] | None:
+    def _embedding_from_container_menu(self) -> EmbeddingChoice | None:
         if not self._docker_ready():
             return None
         containers = provision.list_containers(self.runner)
@@ -566,7 +637,7 @@ class Wizard:
         )
         return self._embedding_from_named_container(containers[index].name)
 
-    def _embedding_from_url(self, url: str | None = None) -> dict[str, Any]:
+    def _embedding_from_url(self, url: str | None = None) -> EmbeddingChoice:
         target = url or DEFAULT_EMBED_URL
         while True:
             chosen = (
@@ -588,7 +659,7 @@ class Wizard:
                 raise SetupAborted("no working embedding endpoint")
             target = chosen
 
-    def _embedding_from_named_container(self, name: str) -> dict[str, Any]:
+    def _embedding_from_named_container(self, name: str) -> EmbeddingChoice:
         if not self._docker_ready():
             raise SetupAborted("Docker is required to use a container")
         containers = provision.list_containers(self.runner)
@@ -612,7 +683,7 @@ class Wizard:
 
     def _embedding_from_container(
         self, container: provision.EmbeddingContainer
-    ) -> dict[str, Any]:
+    ) -> EmbeddingChoice:
         if (
             not container.running
             and not self.dry_run
@@ -673,7 +744,7 @@ class Wizard:
         self.prompts.say(f"Using {container.name} at {url} (model={model}, dim={dim})")
         return self._embedding_result(url, model, dim, service=service)
 
-    def _embedding_auto(self) -> dict[str, Any]:
+    def _embedding_auto(self) -> EmbeddingChoice:
         if self.model is not None:
             model = catalog.for_key(self.model)
             if model is None:
@@ -701,7 +772,7 @@ class Wizard:
 
     def _provision_embedding(
         self, model: catalog.EmbeddingModel, destination: Path, *, download: bool
-    ) -> dict[str, Any]:
+    ) -> EmbeddingChoice:
         if not self._docker_ready():
             raise SetupAborted("Docker is required to run a downloaded embedding model")
         gpu_info = self._resolve_gpu()
@@ -762,7 +833,9 @@ class Wizard:
             provision.EMBED_SERVICE,
             fallback=provision.EMBED_CONTAINER,
         )
-        result["service"]["container"] = container
+        result = replace(
+            result, service={**(result.service or {}), "container": container}
+        )
         # Trust the daemon over the port we asked for: compose may reuse the
         # existing container, whose published port is the one that answers.
         published = provision.container_url(
@@ -771,7 +844,7 @@ class Wizard:
         if published is not None and published != url:
             self.prompts.say(f"{container} publishes {published}, not {url}.")
             url = published
-            result["base_url"] = url
+            result = replace(result, base_url=url)
         self.prompts.say(f"Waiting for {container} to answer at {url} ...")
         if not provision.wait_until(
             lambda: probe.embedding_dim(self.http, url, model.api_model) is not None,
@@ -780,8 +853,7 @@ class Wizard:
         ):
             self.prompts.say("The model is still loading; the server will wait for it.")
         probed = probe.embedding_dim(self.http, url, model.api_model)
-        result["dim"] = probed or model.dim
-        return result
+        return replace(result, dim=probed or model.dim)
 
     def _compose_start(self, compose_file: Path, service: str, port: int) -> str | None:
         """`compose up`, clearing a port clash with a prompt instead of aborting.
@@ -825,26 +897,21 @@ class Wizard:
         gpu_vendor: str | None = None,
         query_prefix: str | None = None,
         document_prefix: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> EmbeddingChoice:
         if query_prefix is None and document_prefix is None:
             query_prefix, document_prefix = model_prompts.defaults_for_model(model)
-        result: dict[str, Any] = {
-            "base_url": base_url.rstrip("/"),
-            "model": model,
-            "dim": dim,
-            "api_key": None,
-            "query_prefix": query_prefix,
-            "document_prefix": document_prefix,
-        }
-        if service:
-            result["service"] = service
-        if model_key:
-            result["model_key"] = model_key
-        if model_file:
-            result["model_file"] = model_file
-        if gpu_vendor:
-            result["gpu"] = gpu_vendor
-        return result
+        return EmbeddingChoice(
+            base_url=base_url.rstrip("/"),
+            model=model,
+            dim=dim,
+            api_key=None,
+            query_prefix=query_prefix,
+            document_prefix=document_prefix,
+            service=service or None,
+            model_key=model_key or None,
+            model_file=model_file or None,
+            gpu=gpu_vendor or None,
+        )
 
     def _embed_port(self) -> int:
         """Keep the running container's published port so re-runs don't churn."""
@@ -869,7 +936,7 @@ class Wizard:
         ask_key: bool,
         default_model: str,
         service: dict[str, Any] | None = None,
-    ) -> dict[str, Any] | None:
+    ) -> EmbeddingChoice | None:
         key: str | None = None
         if ask_key:
             key = (
@@ -899,9 +966,9 @@ class Wizard:
             if dim is None:
                 return None
             self.prompts.say(f"Embedding dimension: {dim}")
-        result = self._embedding_result(url, model, dim, service=service)
-        result["api_key"] = key
-        return result
+        return replace(
+            self._embedding_result(url, model, dim, service=service), api_key=key
+        )
 
     # -- vector store ----------------------------------------------------
 
@@ -920,7 +987,7 @@ class Wizard:
         if not paths:
             return "sqlite-vec"
         try:
-            raw = configfile.load_layered_config(paths)
+            raw = configfile.load_config(paths[-1])
         except ConfigError:
             return "sqlite-vec"
         return self._vector_store_from_raw(raw)
@@ -953,7 +1020,7 @@ class Wizard:
             return "faiss"
         return order[choice]
 
-    def _step_qdrant(self) -> dict[str, Any]:
+    def _step_qdrant(self) -> QdrantChoice:
         if not self._docker_ready():
             url = self._ask_text("Qdrant URL", default="http://localhost:6333")
             return self._qdrant_result(url)
@@ -980,7 +1047,7 @@ class Wizard:
         url = self._ask_text("Qdrant URL", default="http://localhost:6333")
         return self._qdrant_result(url)
 
-    def _qdrant_from_container(self, container: provision.Container) -> dict[str, Any]:
+    def _qdrant_from_container(self, container: provision.Container) -> QdrantChoice:
         if (
             not container.running
             and not self.dry_run
@@ -1010,7 +1077,7 @@ class Wizard:
         )
         return self._qdrant_result(url, service)
 
-    def _qdrant_auto(self) -> dict[str, Any]:
+    def _qdrant_auto(self) -> QdrantChoice:
         if not self.dry_run and not self._docker_ready():
             raise SetupAborted("Docker is required for automatic Qdrant setup")
         compose_file = provision.compose_path(self.home)
@@ -1037,7 +1104,7 @@ class Wizard:
         }
         if self.dry_run:
             self.prompts.say(f"Would add the 'qdrant' service to {compose_file}")
-            return {"url": url, "service": service}
+            return QdrantChoice(url=url, service=service)
         provision.write_compose(
             compose_file, {provision.QDRANT_SERVICE: provision.qdrant_service(port)}
         )
@@ -1062,17 +1129,14 @@ class Wizard:
             output=self.prompts.say,
         ):
             self.prompts.say("Qdrant is still starting; the server will wait for it.")
-        return {"url": url, "service": service}
+        return QdrantChoice(url=url, service=service)
 
     def _qdrant_result(
         self, url: str, service: dict[str, Any] | None = None
-    ) -> dict[str, Any]:
+    ) -> QdrantChoice:
         if not self.dry_run and not probe.qdrant_ready(self.http, url):
             self.prompts.say(f"Warning: {url} did not answer; saving it anyway.")
-        result: dict[str, Any] = {"url": url.rstrip("/")}
-        if service is not None:
-            result["service"] = service
-        return result
+        return QdrantChoice(url=url.rstrip("/"), service=service)
 
     def _resolve_gpu(self) -> gpu.GpuInfo:
         info = gpu.detect_gpu(
@@ -1133,14 +1197,14 @@ class Wizard:
         if not paths:
             return 0.0
         try:
-            raw = configfile.load_layered_config(paths)
+            raw = configfile.load_config(paths[-1])
         except ConfigError:
             return 0.0
         return _sweep_from_raw(raw)
 
     def _step_sweep(self) -> float:
         """Ask about the periodic reconciliation sweep; 0 means watcher only."""
-        if self.sweep_seconds is not None:
+        if self.sweep_seconds is not None and math.isfinite(self.sweep_seconds):
             return self.sweep_seconds
         existing = self._existing_sweep_seconds()
         if not self._ask_yes_no(
@@ -1157,7 +1221,7 @@ class Wizard:
             except ValueError:
                 self.prompts.say("Enter a number of seconds.")
                 continue
-            if value <= 0:
+            if not math.isfinite(value) or value <= 0:
                 self.prompts.say("The interval must be greater than zero.")
                 continue
             return value
@@ -1194,22 +1258,26 @@ class Wizard:
 
     def _write_global_config(
         self,
-        embedding: dict[str, Any],
+        embedding: EmbeddingChoice,
         backend: str,
-        qdrant: dict[str, Any] | None,
+        qdrant: QdrantChoice | None,
         sweep_seconds: float,
     ) -> tuple[Path, ...]:
+        if backend == "qdrant" and qdrant is None:
+            raise SetupAborted(
+                "qdrant backend selected but no Qdrant settings were collected"
+            )
         embedding_section: dict[str, Any] = {
-            "base_url": embedding["base_url"],
-            "model": embedding["model"],
-            "dim": embedding["dim"],
-            "api_key": embedding.get("api_key"),
+            "base_url": embedding.base_url,
+            "model": embedding.model,
+            "dim": embedding.dim,
+            "api_key": embedding.api_key,
             "timeout_s": 15.0,
-            "query_prefix": embedding.get("query_prefix"),
-            "document_prefix": embedding.get("document_prefix"),
+            "query_prefix": embedding.query_prefix,
+            "document_prefix": embedding.document_prefix,
         }
-        if embedding.get("service"):
-            embedding_section["service"] = embedding["service"]
+        if embedding.service:
+            embedding_section["service"] = embedding.service
         document: dict[str, Any] = {
             "version": configfile.CONFIG_VERSION,
             "vector_store": backend,
@@ -1221,8 +1289,9 @@ class Wizard:
         }
         setup: dict[str, Any] = {}
         for key in ("model_key", "model_file", "gpu"):
-            if embedding.get(key):
-                setup[key] = embedding[key]
+            value = getattr(embedding, key)
+            if value:
+                setup[key] = value
         if self._record_tool_env is not None:
             if self._record_install_kind is not None:
                 setup["install_kind"] = self._record_install_kind
@@ -1235,10 +1304,11 @@ class Wizard:
         if setup:
             document["setup"] = setup
         if backend == "qdrant":
-            assert qdrant is not None
-            document["qdrant"] = {"url": qdrant["url"]}
-            if qdrant.get("service"):
-                document["qdrant"]["service"] = qdrant["service"]
+            assert qdrant is not None  # narrowed by the guard above
+            qdrant_section: dict[str, Any] = {"url": qdrant.url}
+            if qdrant.service:
+                qdrant_section["service"] = qdrant.service
+            document["qdrant"] = qdrant_section
         target = self.config_path or self._global_config_path()
         return (self._write_one(target, document),)
 
@@ -1268,7 +1338,12 @@ class Wizard:
             self.prompts.say(f"Would install {spec} with uv tool ({kind})")
             root = install.tool_env_root(self.runner)
             if root is None:
-                raise SetupAborted(f"{spec} is not installed yet and this is a dry run")
+                # F-29: a first-ever dry run previews against the expected
+                # tool root instead of aborting before harness previews.
+                base = install.tool_dir(self.runner) or (
+                    self.home / ".local" / "share" / "uv" / "tools"
+                )
+                root = base / install.TOOL_NAME
         else:
             root = install.ensure_tool(
                 self.runner,
@@ -1288,15 +1363,31 @@ class Wizard:
         if not specs:
             self.prompts.say("No harness plugins found.")
             return
-        detections = {
-            index: spec.detection(self.home, self.runner)
-            for index, spec in enumerate(specs)
-        }
-        detected = [index for index, found in detections.items() if found is not None]
-        self._prune_undetected({specs[index].name for index in detected})
+        by_name = {spec.name: spec for spec in specs}
+        # T-3d: an explicit --harnesses selection is parsed first and only
+        # the selected specs are probed (17 sequential --version subprocess
+        # runs for one named harness was pure waste). Interactive runs
+        # still probe everything for the menu's detected marks.
+        selected: list[int] | None = None
         if self.harnesses is not None:
             selected = self._parse_harness_selection(self.harnesses, specs)
-        else:
+        probe_indexes = selected if selected is not None else range(len(specs))
+        detections = {
+            index: specs[index].detection(self.home, self.runner)
+            for index in probe_indexes
+        }
+        detected = [index for index, found in detections.items() if found is not None]
+        # Only harnesses actually probed may be pruned as undetected (T-3d):
+        # an explicit selection leaves the rest unevaluated, not "gone".
+        probed_names = (
+            {specs[index].name for index in probe_indexes}
+            if selected is not None
+            else None
+        )
+        self._prune_undetected(
+            {specs[index].name for index in detected}, by_name, probed_names
+        )
+        if selected is None:
             recorded = {item["name"] for item in self._record_harnesses}
             # Preselect what is both recorded and detected: the list is a saved
             # selection, and a harness that is gone has been pruned above.
@@ -1308,7 +1399,6 @@ class Wizard:
                 default=default,
                 detected=detected,
             )
-        by_name = {spec.name: spec for spec in specs}
         records = {item["name"]: item for item in self._record_harnesses}
         selected_names = {specs[index].name for index in selected}
         for name, record in records.items():
@@ -1325,19 +1415,27 @@ class Wizard:
         for index in selected:
             spec = specs[index]
             effective = entries.scope_for(spec, scope)
-            target = write.choose_target(spec, effective, self.cwd, self.home)
-            if target is None:
-                self.prompts.say(f"{spec.label} has no {effective} config path.")
-                continue
-            resolved = target.resolve()
             previous = records.get(spec.name)
             prior = (
                 Scope.parse(previous.get("scope", "")) if previous is not None else ()
             )
-            if resolved in written:
+            # Dedup key only (F-19/F-28): the predicted target(s) this spec
+            # would write. A fresh install passes target=None so the ladder
+            # can take the client CLI route (Cursor); explicit targets stay
+            # reserved for repins of recorded files.
+            predicted = {
+                target.resolve()
+                for target in entries.entry_targets(
+                    spec, effective, self.cwd, self.home
+                )
+            }
+            shared = next(
+                (written[path] for path in predicted if path in written), None
+            )
+            if shared is not None:
                 self.prompts.say(
-                    f"{target} was already updated for {written[resolved].label}; "
-                    f"skipping {spec.label}."
+                    f"the entry for {spec.label} was already written by "
+                    f"{shared.label}; skipping {spec.label}."
                 )
                 kept[spec.name] = _record(spec, {*prior, effective})
                 continue
@@ -1352,7 +1450,7 @@ class Wizard:
                 runner=self.runner,
                 dry_run=self.dry_run,
                 say=self.prompts.say,
-                target=target,
+                target=None,
             )
             self.prompts.say(_entry_message(spec, outcome))
             if not outcome.wrote and outcome.path is not None:
@@ -1365,9 +1463,13 @@ class Wizard:
                         {},
                     )
                 )
-            written[resolved] = spec
-            self._written_harnesses.append((spec, target))
-            kept[spec.name] = _record(spec, {*prior, outcome.scope})
+            # F-28: only a harness whose entry actually landed counts as
+            # installed (dedup + install record), never a failed write.
+            if outcome.wrote:
+                kept[spec.name] = _record(spec, {*prior, outcome.scope})
+                if outcome.path is not None:
+                    written[outcome.path.resolve()] = spec
+                    self._written_harnesses.append((spec, outcome.path))
         self._record_harnesses = [kept[name] for name in sorted(kept)]
         self._step_gitignore(scope, specs, selected)
 
@@ -1424,7 +1526,12 @@ class Wizard:
         if added:
             self.prompts.say("Added to .gitignore: " + ", ".join(added))
 
-    def _prune_undetected(self, detected_names: set[str]) -> None:
+    def _prune_undetected(
+        self,
+        detected_names: set[str],
+        specs_by_name: dict[str, HarnessSpec] | None = None,
+        probed_names: set[str] | None = None,
+    ) -> None:
         """Validate the record against detection and prune what is gone.
 
         A recorded harness that no longer probes as installed has usually been
@@ -1435,12 +1542,16 @@ class Wizard:
         """
         if not self._record_harnesses:
             return
-        specs = {spec.name: spec for spec in load_harnesses()}
+        # T-3d: reuse the caller's already-loaded specs when given.
+        specs = specs_by_name or {spec.name: spec for spec in load_harnesses()}
         kept: list[dict[str, str]] = []
         for record in self._record_harnesses:
             name = record["name"]
             if name in detected_names:
                 kept.append(record)
+                continue
+            if probed_names is not None and name not in probed_names:
+                kept.append(record)  # unevaluated this run; removal loop decides
                 continue
             spec = specs.get(name)
             if spec is None:
@@ -1510,21 +1621,20 @@ class Wizard:
 
     def _summary(
         self,
-        embedding: dict[str, Any],
+        embedding: EmbeddingChoice,
         backend: str,
-        qdrant: dict[str, Any] | None,
+        qdrant: QdrantChoice | None,
         config_paths: tuple[Path, ...],
         install_result: install.InstallResult,
         sweep_seconds: float,
     ) -> None:
-        dim = int(embedding["dim"])
+        dim = int(embedding.dim)
         self.prompts.say()
         self.prompts.say("Setup complete.")
         for path in config_paths:
             self.prompts.say(f"  config:       {path}")
         self.prompts.say(
-            f"  embedding:    {embedding['base_url']} "
-            f"(model={embedding['model']}, dim={dim})"
+            f"  embedding:    {embedding.base_url} (model={embedding.model}, dim={dim})"
         )
         self.prompts.say(f"  vector store: {backend}")
         self.prompts.say(
@@ -1540,11 +1650,10 @@ class Wizard:
         self.prompts.say(f"  kind:         {kind}")
         self.prompts.say(f"  compose:      {provision.compose_path(self.home)}")
         self.prompts.say(f"  models:       {provision.model_dir(self.home)}")
-        if embedding.get("gpu"):
-            self.prompts.say(f"  gpu backend:  {embedding['gpu']}")
-        if backend == "qdrant":
-            assert qdrant is not None
-            self.prompts.say(f"  qdrant:       {qdrant['url']}")
+        if embedding.gpu:
+            self.prompts.say(f"  gpu backend:  {embedding.gpu}")
+        if backend == "qdrant" and qdrant is not None:
+            self.prompts.say(f"  qdrant:       {qdrant.url}")
         for spec, target in self._written_harnesses:
             self.prompts.say(f"  harness:      {spec.label} -> {target}")
         self.prompts.say()
@@ -1560,23 +1669,23 @@ class Wizard:
             )
 
 
-def _install_only(args: argparse.Namespace) -> int:
+def _install_only(options: cli.SetupOptions) -> int:
     """Install this checkout (or the published wheel) as a uv tool; no prompts."""
     prompts = Prompter()
     runner = provision.Runner()
     if install.ensure_uv(runner, output=prompts.say) is None:
         return 1
-    repo_root = args.repo_root
+    repo_root = options.repo_root
     if repo_root is None:
         repo_root = _default_repo_root()
-    editable = not args.wheel and repo_root is not None
-    if not args.wheel and repo_root is None:
+    editable = not options.wheel and repo_root is not None
+    if not options.wheel and repo_root is None:
         prompts.say("No source checkout found; installing the published wheel.")
     spec = install.install_spec(
         repo_root, logging_setup.package_version(), editable=editable
     )
     kind = "editable" if editable else "wheel"
-    if args.dry_run:
+    if options.dry_run:
         prompts.say(f"Would install {spec} with uv tool ({kind})")
         return _repin_recorded_harnesses(prompts, dry_run=True)
     root = install.ensure_tool(
@@ -1676,198 +1785,29 @@ def _repin_recorded_harnesses(prompts: Prompter, *, dry_run: bool) -> int:
 
 
 def run(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        prog="simple-code-indexer setup",
-        description="Interactive setup for simple-code-indexer.",
-    )
-    parser.add_argument(
-        "--dry-run", action="store_true", help="print actions without changing anything"
-    )
-    parser.add_argument(
-        "--yes", action="store_true", help="accept every recommended default"
-    )
-    parser.add_argument("--scope", default=None, help=argparse.SUPPRESS)
-    parser.add_argument("--config", type=Path, default=None)
-    parser.add_argument("--repo-root", type=Path, default=None)
-    parser.add_argument(
-        "--model-url", default=None, help="override the model download URL"
-    )
-    parser.add_argument(
-        "--model",
-        choices=[model.key for model in catalog.CATALOG],
-        default=None,
-        help="download this embedding model without asking",
-    )
-    parser.add_argument(
-        "--gpu",
-        choices=["auto", "nvidia", "amd", "intel", "cpu"],
-        default=None,
-        help="override GPU detection for the container image",
-    )
-    parser.add_argument(
-        "--vector-store",
-        choices=["sqlite-vec", "faiss", "qdrant"],
-        default=None,
-        help="force the semantic backend",
-    )
-    parser.add_argument(
-        "--container",
-        default=None,
-        help="use this existing Docker container for embeddings",
-    )
-    parser.add_argument(
-        "--embedding-url",
-        default=None,
-        help="use this existing embedding server URL",
-    )
-    parser.add_argument(
-        "--embedding-model",
-        default=None,
-        help="override the served embedding model name",
-    )
-    parser.add_argument(
-        "--config-mode",
-        choices=["use", "reconfigure"],
-        default=None,
-        help="answer the existing-global-config prompt",
-    )
-    parser.add_argument(
-        "--sweep-seconds",
-        type=float,
-        default=None,
-        help=(
-            "periodic reconciliation sweep interval; 0 disables it (default: ask, off)"
-        ),
-    )
-    parser.add_argument(
-        "--harnesses",
-        nargs="?",
-        const=LIST_HARNESSES,
-        default=None,
-        help=(
-            "with no value: list every harness and whether it was detected; "
-            "otherwise 'all', 'none', or a comma-separated list of names to install"
-        ),
-    )
-    parser.add_argument(
-        "--harness-scope",
-        choices=[Scope.GLOBAL, Scope.PROJECT],
-        default=None,
-        help=(
-            "global (default) serves every project with no pin; project writes "
-            "into the current workspace and pins it (a project config only one "
-            "workspace can use)"
-        ),
-    )
-    parser.add_argument(
-        "--gitignore",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="add project-scope config files and .simple-ci/ to .gitignore",
-    )
-    parser.add_argument(
-        "--wheel",
-        action="store_true",
-        help=(
-            "install a built wheel instead of an editable link (prod validation); "
-            "the harness entry is unchanged"
-        ),
-    )
-    parser.add_argument(
-        "--install-only",
-        action="store_true",
-        help="install the uv tool environment and exit (no config or entries)",
-    )
-    parser.add_argument(
-        "--uninstall",
-        action="store_true",
-        help="remove the uv tool environment, config, services, models and MCP entries",
-    )
-    parser.add_argument(
-        "--keep-models",
-        action="store_true",
-        help="with --uninstall: keep the downloaded model cache",
-    )
-    args = parser.parse_args(argv)
-    if args.scope is not None:
-        parser.error(
-            "--scope was removed: configuration is always global "
-            "(~/.simple-ci/config.yaml)"
-        )
-    if args.sweep_seconds is not None and args.sweep_seconds < 0:
-        parser.error("--sweep-seconds must be 0 (disabled) or a positive number")
-    install_flags = {
-        "--model": args.model,
-        "--model-url": args.model_url,
-        "--container": args.container,
-        "--embedding-url": args.embedding_url,
-        "--embedding-model": args.embedding_model,
-        "--vector-store": args.vector_store,
-        "--gpu": args.gpu,
-        "--harnesses": args.harnesses,
-        "--harness-scope": args.harness_scope,
-        "--gitignore": args.gitignore,
-        "--config-mode": args.config_mode,
-        "--sweep-seconds": args.sweep_seconds,
-    }
-    if args.keep_models and not args.uninstall:
-        parser.error("--keep-models requires --uninstall")
-    if args.install_only and args.uninstall:
-        parser.error("--install-only and --uninstall cannot be combined")
-    if args.harnesses == LIST_HARNESSES:
+    options = cli.parse_setup_argv(argv)
+    if options.harnesses == LIST_HARNESSES:
         # A read-only report: no prompt, no config write, no tool install.
-        if args.uninstall or args.install_only:
-            parser.error("--harnesses without a value only lists; drop the flag")
         for row in _detection_table(load_harnesses(), Path.home(), provision.Runner()):
             print(row)
         return 0
-    if args.uninstall:
-        conflicts = [name for name, value in install_flags.items() if value is not None]
-        if args.wheel:
-            conflicts.append("--wheel")
-        if conflicts:
-            parser.error("--uninstall does not accept " + ", ".join(conflicts))
+    if options.uninstall:
         return uninstall.Uninstaller(
             home=Path.home(),
             prompts=Prompter(),
             runner=provision.Runner(),
             platform=sys.platform,
-            config_path=args.config.expanduser() if args.config else None,
-            keep_models=args.keep_models,
-            dry_run=args.dry_run,
-            assume_yes=args.yes,
+            config_path=options.config_path,
+            keep_models=options.keep_models,
+            dry_run=options.dry_run,
+            assume_yes=options.assume_yes,
             server_name=SERVER_NAME,
         ).run()
-    if args.install_only:
-        conflicts = [name for name, value in install_flags.items() if value is not None]
-        if args.config is not None:
-            conflicts.append("--config")
-        if conflicts:
-            parser.error("--install-only does not accept " + ", ".join(conflicts))
-        return _install_only(args)
-    if args.repo_root is None:
-        args.repo_root = _default_repo_root()
-    wizard = Wizard(
-        cwd=Path.cwd(),
-        repo_root=args.repo_root,
-        dry_run=args.dry_run,
-        assume_yes=args.yes,
-        config_path=args.config.expanduser() if args.config else None,
-        model_url=args.model_url,
-        model=args.model,
-        gpu_backend=args.gpu,
-        config_mode=args.config_mode,
-        vector_store=args.vector_store,
-        container=args.container,
-        embedding_url=args.embedding_url,
-        embedding_model=args.embedding_model,
-        harnesses=args.harnesses,
-        editable=not args.wheel,
-        sweep_seconds=args.sweep_seconds,
-        harness_scope=args.harness_scope,
-        gitignore=args.gitignore,
-    )
-    return wizard.run()
+    if options.install_only:
+        return _install_only(options)
+    if options.repo_root is None:
+        options = replace(options, repo_root=_default_repo_root())
+    return Wizard(cwd=Path.cwd(), options=options).run()
 
 
 if __name__ == "__main__":

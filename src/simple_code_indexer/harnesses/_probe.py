@@ -130,17 +130,20 @@ def probe_binaries(
     binaries: Sequence[str], args: Sequence[str], runner: Runnable
 ) -> Detection | None:
     """First binary that answers wins; else the first one merely on `PATH`."""
-    found: str | None = None
+    found_binary: str | None = None
     for binary in binaries:
         resolved = responds(runner, binary, args)
         if resolved is not None:
             command = " ".join([binary, *args])
             return Detection(CLI, command)
-        if found is None:
+        if found_binary is None:
             try:
-                found = runner.which(binary)
+                if runner.which(binary) is not None:
+                    found_binary = binary
             except OSError:
-                found = None
-    if found is not None:
-        return Detection(BINARY, f"{binaries[0]} on PATH")
+                # A failing `which` for one candidate says nothing about an
+                # earlier hit, so keep it (ISS-008).
+                continue
+    if found_binary is not None:
+        return Detection(BINARY, f"{found_binary} on PATH")
     return None

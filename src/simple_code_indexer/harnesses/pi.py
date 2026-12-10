@@ -51,8 +51,6 @@ def cli_add(
         argv.append("-l")
     elif scope != "global":
         return None
-    for key, value in (entry.get("env") or {}).items():
-        argv += ["--env", f"{key}={value}"]
     exposure = entry.get("exposure")
     if isinstance(exposure, str):
         argv += ["--exposure", exposure]

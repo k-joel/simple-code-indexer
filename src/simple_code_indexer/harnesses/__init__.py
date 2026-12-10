@@ -32,9 +32,10 @@ permanent debug/pre-marker fallback; the flag always wins. Entries written befor
 either existed are still served: when the cwd is not a plausible project the server
 asks every resolver instead (see ``discover_workspace``).
 
-Search order (later wins): builtin package → ``<repo>/harnesses`` →
-``<workspace>/harnesses``. A user plugin overrides a builtin by NAME; bad
-plugins are logged and skipped.
+Search order (later wins): builtin package → this checkout's tracked
+``harnesses/``. A workspace's own ``harnesses/*.py`` is **never** loaded —
+the tree being indexed must not be treated as code (F-01). A user plugin
+overrides a builtin by NAME; bad plugins are logged and skipped.
 
 Entries are global-only (ADR-015): a plugin must never put per-project data in
 the entry it builds — no ``cwd`` derived from ``env``, no
@@ -53,15 +54,15 @@ workspace, so they carry the explicit pin ``serve --workspace <abs workspace>``
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import logging
 import os
 import re
-import threading
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 from simple_code_indexer.harnesses import _json, _probe, _toml, _yaml
 from simple_code_indexer.harnesses._probe import Detection
@@ -70,19 +71,48 @@ from simple_code_indexer.harnesses._probe import spawnable as spawnable
 logger = logging.getLogger(__name__)
 
 EntryFn = Callable[[list[str], dict[str, str]], dict[str, Any]]
-RenderFn = Callable[..., str]
-RemoveFn = Callable[..., str | None]
 ResolveWorkspaceFn = Callable[[Path], Path | None]
-CliAddFn = Callable[..., "list[str] | None"]
-"""`cli_add(scope, workspace, name, command, entry) -> argv | None`.
 
-`command` is the final argv (already pinned for project scope) and `entry` is
-the plugin's canonical entry, so a client CLI can be handed either shape.
-``None`` means "this client's CLI cannot express that scope" — the wizard then
-writes the config file itself.
-"""
-CliRemoveFn = Callable[..., "list[str] | None"]
-"""`cli_remove(scope, workspace, name) -> argv | None`."""
+
+class RenderFn(Protocol):
+    """`render(existing, *, name, command, env) -> merged text`."""
+
+    def __call__(
+        self, existing: str, *, name: str, command: list[str], env: dict[str, str]
+    ) -> str: ...
+
+
+class RemoveFn(Protocol):
+    """`remove(existing, *, name) -> stripped text | None`."""
+
+    def __call__(self, existing: str, *, name: str) -> str | None: ...
+
+
+class CliAddFn(Protocol):
+    """`cli_add(scope, workspace, name, command, entry) -> argv | None`.
+
+    `command` is the final argv (already pinned for project scope) and `entry` is
+    the plugin's canonical entry, so a client CLI can be handed either shape.
+    ``None`` means "this client's CLI cannot express that scope" — the wizard then
+    writes the config file itself.
+    """
+
+    def __call__(
+        self,
+        scope: str,
+        workspace: Path,
+        name: str,
+        command: list[str],
+        entry: dict[str, Any],
+    ) -> list[str] | None: ...
+
+
+class CliRemoveFn(Protocol):
+    """`cli_remove(scope, workspace, name) -> argv | None`."""
+
+    def __call__(self, scope: str, workspace: Path, name: str) -> list[str] | None: ...
+
+
 CliTargetFn = Callable[[str], "str | None"]
 """`cli_target(scope) -> config pattern | None`.
 
@@ -292,57 +322,50 @@ def _apply_home_overrides(raw: str, home: Path) -> str:
     return expanded
 
 
-_HARNESSES: tuple[HarnessSpec, ...] | None = None
-_HARNESSES_LOCK = threading.Lock()
-
-
-def get_harnesses() -> tuple[HarnessSpec, ...]:
-    global _HARNESSES
-    if _HARNESSES is None:
-        with _HARNESSES_LOCK:
-            if _HARNESSES is None:
-                _HARNESSES = tuple(load_harnesses())
-    return _HARNESSES
-
-
-def reset_harnesses() -> None:
-    """Drop the cached plugin list (tests only)."""
-    global _HARNESSES
-    with _HARNESSES_LOCK:
-        _HARNESSES = None
-
-
 def load_harnesses(
     *,
     user_dirs: Sequence[Path] | None = None,
     include_builtin: bool = True,
 ) -> list[HarnessSpec]:
-    """Build a fresh list; `user_dirs=None` uses the default search paths."""
+    """Build a fresh list; `user_dirs=None` uses the default search paths.
+
+    Directories are deduplicated by resolved path (T-3d): the same dir
+    passed twice (or named as both builtin and user dir) must not execute
+    its plugins twice.
+    """
     specs: dict[str, HarnessSpec] = {}
+    seen: set[Path] = set()
     if include_builtin:
-        _load_dir(specs, Path(__file__).resolve().parent, prefix="builtin")
+        builtin_dir = Path(__file__).resolve().parent
+        seen.add(builtin_dir)
+        _load_dir(specs, builtin_dir, prefix="builtin")
     directories = (
         list(user_dirs) if user_dirs is not None else default_user_harness_dirs()
     )
     for directory in directories:
+        try:
+            resolved = directory.resolve()
+        except OSError:
+            resolved = directory
+        if resolved in seen:
+            continue
+        seen.add(resolved)
         _load_dir(specs, directory, prefix="user")
     return [specs[name] for name in sorted(specs)]
 
 
 def default_user_harness_dirs(workspace: Path | None = None) -> list[Path]:
-    """Repo-root harnesses/ (walk up to pyproject.toml) then workspace harnesses/.
+    """Only this checkout's tracked ``harnesses/`` drop-ins.
 
-    `workspace` is explicit when the caller is *resolving* the workspace
-    (`discover_workspace`); otherwise `workspace_root_from_env()` is used.
+    A workspace's own ``harnesses/*.py`` files are **never** loaded: this
+    tool indexes untrusted trees, so the tree must not be treated as code
+    (F-01). ``workspace`` is accepted (and ignored) for caller compatibility
+    — ``discover_workspace`` passes the cwd it is resolving.
     """
-    from simple_code_indexer.config import workspace_root_from_env
-
     dirs: list[Path] = []
     repo_harnesses = _repo_harnesses_dir()
     if repo_harnesses is not None:
         dirs.append(repo_harnesses)
-    base = workspace if workspace is not None else workspace_root_from_env()
-    dirs.append(base / "harnesses")
     return dirs
 
 
@@ -456,6 +479,34 @@ def _load_file(path: Path, *, prefix: str) -> HarnessSpec | None:
     return _spec_from_module(module, path)
 
 
+def _arity_ok(
+    fn: Callable[..., Any],
+    positional: int,
+    *,
+    keyword_only: Iterable[str] = (),
+) -> bool:
+    """Runtime shape check for dynamically loaded plugin callables (F-18).
+
+    Protocols type-check our own plugins but cannot type-check a drop-in
+    loaded by exec; a wrong-arity callable must be rejected at load, not
+    discovered at write time. The check binds a dummy call exactly the way the
+    call sites do — `fn(arg0, name=…)` — so a plugin may declare those
+    parameters positionally or keyword-only (ISS-007); only a signature that
+    cannot accept the call at all is rejected. Callables `inspect` cannot
+    describe always pass.
+    """
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    dummy = object()
+    try:
+        signature.bind(*[dummy] * positional, **{name: dummy for name in keyword_only})
+    except TypeError:
+        return False
+    return True
+
+
 def _spec_from_module(module: ModuleType, path: Path) -> HarnessSpec | None:
     name = getattr(module, "NAME", None)
     if not isinstance(name, str) or not name:
@@ -473,29 +524,62 @@ def _spec_from_module(module: ModuleType, path: Path) -> HarnessSpec | None:
     if render is not None and not callable(render):
         logger.warning("harness plugin %s render must be callable", path)
         return None
+    if render is not None and not _arity_ok(
+        render, 1, keyword_only=("name", "command", "env")
+    ):
+        logger.warning(
+            "harness plugin %s render must accept (existing, *, name, command, env)",
+            path,
+        )
+        return None
     remove = getattr(module, "remove", None)
     if remove is not None and not callable(remove):
         logger.warning("harness plugin %s remove must be callable", path)
+        return None
+    if remove is not None and not _arity_ok(remove, 1, keyword_only=("name",)):
+        logger.warning("harness plugin %s remove must accept (existing, *, name)", path)
         return None
     entry = getattr(module, "entry", None)
     if entry is not None and not callable(entry):
         logger.warning("harness plugin %s entry must be callable", path)
         return None
+    if entry is not None and not _arity_ok(entry, 2):
+        logger.warning("harness plugin %s entry must accept (command, env)", path)
+        return None
     resolve_workspace = getattr(module, "resolve_workspace", None)
     if resolve_workspace is not None and not callable(resolve_workspace):
         logger.warning("harness plugin %s resolve_workspace must be callable", path)
+        return None
+    if resolve_workspace is not None and not _arity_ok(resolve_workspace, 1):
+        logger.warning("harness plugin %s resolve_workspace must accept (cwd)", path)
         return None
     cli_add = getattr(module, "cli_add", None)
     if cli_add is not None and not callable(cli_add):
         logger.warning("harness plugin %s cli_add must be callable", path)
         return None
+    if cli_add is not None and not _arity_ok(cli_add, 5):
+        logger.warning(
+            "harness plugin %s cli_add must accept "
+            "(scope, workspace, name, command, entry)",
+            path,
+        )
+        return None
     cli_remove = getattr(module, "cli_remove", None)
     if cli_remove is not None and not callable(cli_remove):
         logger.warning("harness plugin %s cli_remove must be callable", path)
         return None
+    if cli_remove is not None and not _arity_ok(cli_remove, 3):
+        logger.warning(
+            "harness plugin %s cli_remove must accept (scope, workspace, name)",
+            path,
+        )
+        return None
     cli_target = getattr(module, "cli_target", None)
     if cli_target is not None and not callable(cli_target):
         logger.warning("harness plugin %s cli_target must be callable", path)
+        return None
+    if cli_target is not None and not _arity_ok(cli_target, 1):
+        logger.warning("harness plugin %s cli_target must accept (scope)", path)
         return None
     enabled = getattr(module, "ENABLED", False)
     if not isinstance(enabled, bool):

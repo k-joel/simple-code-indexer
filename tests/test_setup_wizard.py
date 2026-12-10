@@ -9,10 +9,12 @@ from typing import Any
 import pytest
 import yaml
 
+from _helpers import FakeRunner
 from simple_code_indexer import configfile, logging_setup, model_prompts
 from simple_code_indexer.config import ipv4_loopback, load_settings
 from simple_code_indexer.harnesses import load_harnesses
 from simple_code_indexer.setup_wizard import (
+    EmbeddingChoice,
     SetupAborted,
     Wizard,
     entries,
@@ -25,7 +27,28 @@ from simple_code_indexer.setup_wizard import run as wizard_run
 from simple_code_indexer.setup_wizard.catalog import CATALOG
 from simple_code_indexer.setup_wizard.probe import Http
 from simple_code_indexer.setup_wizard.prompts import Prompter
-from simple_code_indexer.setup_wizard.provision import CommandResult, Runner
+from simple_code_indexer.setup_wizard.provision import CommandResult
+
+
+def test_download_redirect_strips_auth_only_cross_host() -> None:
+    """F-20: HF token must not be forwarded to the CDN redirect host."""
+    import urllib.request
+    from typing import cast
+
+    handler = provision._StripAuthOnCrossHostRedirect()
+    req = urllib.request.Request(
+        "https://huggingface.co/model/resolve/main/m.gguf",
+        headers={"Authorization": "Bearer secret"},
+    )
+    redirect = cast(Any, handler.redirect_request)
+    cross = redirect(req, None, 302, "", {}, "https://cdn-lfs.example/model.gguf")
+    assert cross is not None
+    assert cross.get_header("Authorization") is None
+
+    same = redirect(req, None, 302, "", {}, "https://huggingface.co/other")
+    assert same is not None
+    assert same.get_header("Authorization") == "Bearer secret"
+
 
 DIM = 1024
 EMBED_URL = "http://embed.test:9000"
@@ -103,41 +126,6 @@ class ScriptedPrompter(Prompter):
         self.harness_defaults.append(list(default))
         self.harness_detected.append(list(detected))
         return self._multis.pop(0) if self._multis else list(default)
-
-
-class FakeRunner(Runner):
-    def __init__(
-        self,
-        *,
-        which_map: dict[str, str] | None = None,
-        results: dict[tuple[str, ...], CommandResult] | None = None,
-        default: CommandResult | None = None,
-        console_rc: int = 0,
-        creates_tool_env: Path | None = None,
-    ) -> None:
-        self.which_map = which_map or {}
-        self.results = results or {}
-        self.default = default or CommandResult(1)
-        self.console_rc = console_rc
-        self.creates_tool_env = creates_tool_env
-        self.calls: list[list[str]] = []
-        self.console_calls: list[list[str]] = []
-
-    def which(self, name: str) -> str | None:
-        return self.which_map.get(name)
-
-    def run(self, argv: list[str], *, timeout: float = 15.0, cwd=None) -> CommandResult:
-        self.calls.append(list(argv))
-        if self.creates_tool_env is not None and argv[1:3] == ["tool", "install"]:
-            self.creates_tool_env.mkdir(parents=True, exist_ok=True)
-        for prefix, result in self.results.items():
-            if tuple(argv[: len(prefix)]) == prefix:
-                return result
-        return self.default
-
-    def run_console(self, argv: list[str], *, timeout: float = 900.0) -> int:
-        self.console_calls.append(list(argv))
-        return self.console_rc
 
 
 class FakeHttp(Http):
@@ -903,17 +891,17 @@ def test_dry_run_writes_nothing_and_runs_no_commands(tmp_path: Path) -> None:
     assert not (project / ".gitignore").exists()
 
 
-def _embedding() -> dict[str, Any]:
-    return {
-        "base_url": "http://localhost:8080",
-        "model": "embeddinggemma-2",
-        "dim": 768,
-        "query_prefix": model_prompts.GEMMA_CODE_QUERY,
-        "document_prefix": model_prompts.GEMMA_CODE_DOCUMENT,
-        "model_key": "embeddinggemma2",
-        "model_file": "/models/embeddinggemma-2-BF16.gguf",
-        "gpu": "cpu",
-    }
+def _embedding() -> EmbeddingChoice:
+    return EmbeddingChoice(
+        base_url="http://localhost:8080",
+        model="embeddinggemma-2",
+        dim=768,
+        query_prefix=model_prompts.GEMMA_CODE_QUERY,
+        document_prefix=model_prompts.GEMMA_CODE_DOCUMENT,
+        model_key="embeddinggemma2",
+        model_file="/models/embeddinggemma-2-BF16.gguf",
+        gpu="cpu",
+    )
 
 
 def test_global_config_write_creates_only_one_file(tmp_path: Path) -> None:
@@ -1266,19 +1254,13 @@ def test_install_only_installs_the_tool_and_writes_no_config(
     tools.mkdir(parents=True)
     calls: list[list[str]] = []
 
-    class RecordingRunner(Runner):
-        def which(self, name: str) -> str | None:
-            return "/usr/bin/uv" if name == "uv" else None
-
-        def run(
-            self, argv: list[str], *, timeout: float = 15.0, cwd=None
-        ) -> CommandResult:
-            calls.append(list(argv))
-            if argv[1:3] == ["tool", "dir"]:
-                return CommandResult(0, str(tmp_path / "tools"))
-            return CommandResult(0)
-
-    monkeypatch.setattr(provision, "Runner", RecordingRunner)
+    _runner = FakeRunner(
+        which_map={"uv": "/usr/bin/uv"},
+        tool_dir=tmp_path / "tools",
+        default=CommandResult(0),
+    )
+    calls = _runner.calls
+    monkeypatch.setattr(provision, "Runner", lambda: _runner)
 
     code = wizard_run(["--install-only", "--repo-root", str(repo)])
 
@@ -1318,18 +1300,12 @@ def test_install_only_never_repins_to_an_interpreter_that_is_missing(
     )
     monkeypatch.setenv("SIMPLE_CI_CONFIG", str(config))
 
-    class ToolRunner(Runner):
-        def which(self, name: str) -> str | None:
-            return "/usr/bin/uv" if name == "uv" else None
-
-        def run(
-            self, argv: list[str], *, timeout: float = 15.0, cwd=None
-        ) -> CommandResult:
-            if argv[1:3] == ["tool", "dir"]:
-                return CommandResult(0, str(tmp_path / "tools"))
-            return CommandResult(0)
-
-    monkeypatch.setattr(provision, "Runner", ToolRunner)
+    _runner = FakeRunner(
+        which_map={"uv": "/usr/bin/uv"},
+        tool_dir=tmp_path / "tools",
+        default=CommandResult(0),
+    )
+    monkeypatch.setattr(provision, "Runner", lambda: _runner)
 
     assert wizard_run(["--install-only", "--repo-root", str(repo)]) == 1
     assert cursor_config.read_text(encoding="utf-8") == before
@@ -1367,18 +1343,12 @@ def test_install_only_reads_the_config_simple_ci_config_names(
         configfile, "global_config_path", lambda home=None: real_home_record
     )
 
-    class ToolRunner(Runner):
-        def which(self, name: str) -> str | None:
-            return "/usr/bin/uv" if name == "uv" else None
-
-        def run(
-            self, argv: list[str], *, timeout: float = 15.0, cwd=None
-        ) -> CommandResult:
-            if argv[1:3] == ["tool", "dir"]:
-                return CommandResult(0, str(tmp_path / "tools"))
-            return CommandResult(0)
-
-    monkeypatch.setattr(provision, "Runner", ToolRunner)
+    _runner = FakeRunner(
+        which_map={"uv": "/usr/bin/uv"},
+        tool_dir=tmp_path / "tools",
+        default=CommandResult(0),
+    )
+    monkeypatch.setattr(provision, "Runner", lambda: _runner)
 
     assert wizard_run(["--install-only", "--repo-root", str(repo)]) == 0
     assert not (home / ".simple-ci").exists()
@@ -1390,17 +1360,9 @@ def test_install_only_dry_run_runs_nothing(
     _project, _home, repo = _workspace(tmp_path)
     calls: list[list[str]] = []
 
-    class RecordingRunner(Runner):
-        def which(self, name: str) -> str | None:
-            return "/usr/bin/uv" if name == "uv" else None
-
-        def run(
-            self, argv: list[str], *, timeout: float = 15.0, cwd=None
-        ) -> CommandResult:
-            calls.append(list(argv))
-            return CommandResult(0)
-
-    monkeypatch.setattr(provision, "Runner", RecordingRunner)
+    _runner = FakeRunner(which_map={"uv": "/usr/bin/uv"}, default=CommandResult(0))
+    calls = _runner.calls
+    monkeypatch.setattr(provision, "Runner", lambda: _runner)
 
     code = wizard_run(["--install-only", "--dry-run", "--repo-root", str(repo)])
 
@@ -1479,18 +1441,12 @@ def test_install_only_refreshes_the_recorded_entries(
     interpreter.parent.mkdir(parents=True)
     interpreter.write_bytes(b"stub")
 
-    class ToolRunner(Runner):
-        def which(self, name: str) -> str | None:
-            return "/usr/bin/uv" if name == "uv" else None
-
-        def run(
-            self, argv: list[str], *, timeout: float = 15.0, cwd=None
-        ) -> CommandResult:
-            if argv[1:3] == ["tool", "dir"]:
-                return CommandResult(0, str(tmp_path / "tools"))
-            return CommandResult(0)
-
-    monkeypatch.setattr(provision, "Runner", ToolRunner)
+    _runner = FakeRunner(
+        which_map={"uv": "/usr/bin/uv"},
+        tool_dir=tmp_path / "tools",
+        default=CommandResult(0),
+    )
+    monkeypatch.setattr(provision, "Runner", lambda: _runner)
 
     opts = ["--install-only", "--repo-root", str(repo)]
     assert wizard_run(opts) == 0
@@ -1610,7 +1566,7 @@ def test_legacy_record_fields_are_dropped_on_load_and_write(tmp_path: Path) -> N
     assert wizard._record_harnesses == [{"name": "cursor", "scope": "project"}]
 
     paths = wizard._write_global_config(
-        {"base_url": EMBED_URL, "model": "m", "dim": 8}, "faiss", None, 0.0
+        EmbeddingChoice(base_url=EMBED_URL, model="m", dim=8), "faiss", None, 0.0
     )
     text = paths[0].read_text(encoding="utf-8")
     assert _global(home)["setup"]["harnesses"] == [
@@ -1932,7 +1888,7 @@ def test_qwen_container_with_mean_pooling_warns(tmp_path: Path) -> None:
 
     result = wizard._embedding_from_container(container)
 
-    assert result["dim"] == 2560
+    assert result.dim == 2560
     assert any("mean pooling" in message for message in prompts.messages)
 
 
@@ -1990,6 +1946,61 @@ def _scope_wizard(
         harness_scope=scope,
     )
     return wizard, project, home, repo
+
+
+def test_detection_table_tolerates_a_local_only_plugin(tmp_path: Path) -> None:
+    """F-29: `setup --harnesses` must not IndexError on GLOBAL_CONFIGS=()."""
+    from dataclasses import replace as dc_replace
+
+    from simple_code_indexer.setup_wizard import _detection_table
+
+    _project, home, _repo = _workspace(tmp_path)
+    spec = next(s for s in load_harnesses(user_dirs=[]) if s.name == "cursor")
+    local_only = dc_replace(
+        spec, global_configs=(), local_configs=(".cursor/mcp.json",)
+    )
+
+    rows = _detection_table([local_only], home, FakeRunner())
+
+    assert rows[1].startswith("cursor")
+    assert "(project)" in rows[1]
+
+
+def test_dry_run_install_on_a_fresh_machine_does_not_abort(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """F-29: no installed tool env yet => synthesize the expected root."""
+    monkeypatch.setattr(install_mod, "tool_env_root", lambda runner: None)
+    monkeypatch.setattr(install_mod, "tool_dir", lambda runner: None)
+    project, home, repo = _workspace(tmp_path)
+    wizard = Wizard(
+        cwd=project,
+        home=home,
+        repo_root=repo,
+        prompts=ScriptedPrompter(),
+        runner=FakeRunner(),
+        dry_run=True,
+    )
+
+    result = wizard._step_install()
+
+    assert result.root.name == "simple-code-indexer"
+
+
+def test_explicit_selection_probes_only_the_selected_harness(tmp_path: Path) -> None:
+    """T-3d: --harnesses cursor must not probe the other 16 CLIs."""
+    runner = FakeRunner(which_map={"cursor": "/bin/cursor"})
+    wizard, _project, _home, _repo = _scope_wizard(
+        tmp_path, harnesses="cursor", scope="global", runner=runner
+    )
+
+    wizard._step_harnesses(
+        install_mod.InstallResult(root=tmp_path / "tool-env", platform="linux")
+    )
+
+    probed = {call[0] for call in runner.calls}
+    assert probed == {"/bin/cursor"}
+    assert wizard._record_harnesses == [{"name": "cursor", "scope": "global"}]
 
 
 def test_preselect_is_the_recorded_and_detected_intersection(tmp_path: Path) -> None:

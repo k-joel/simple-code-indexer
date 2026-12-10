@@ -157,12 +157,21 @@ def _verify_cli_result(
     stored = read_entry_at(path, spec.format, root_key, server_name)
     if stored is None:
         return f"no {server_name!r} entry in {path}"
+    pinned = pinned_workspace(entry_argv(stored))
     if scope == Scope.PROJECT:
-        if pinned_workspace(entry_argv(stored)) is None:
+        if pinned is None or not _same_workspace(pinned, workspace):
             return f"the entry in {path} is not pinned to {workspace}"
-    elif pinned_workspace(entry_argv(stored)) is not None:
+    elif pinned is not None:
         return f"the global entry in {path} carries a workspace pin"
     return None
+
+
+def _same_workspace(pinned: str, workspace: Path) -> bool:
+    """True when the entry's pin names exactly the requested workspace (F-28)."""
+    try:
+        return Path(pinned).resolve() == workspace.resolve()
+    except OSError:
+        return pinned == str(workspace)
 
 
 def read_entry_at(
@@ -222,8 +231,12 @@ def install_entry(
             NOT_WRITTEN, effective, detail=f"{spec.label} has no config path"
         )
 
-    argv = _cli_argv(spec, effective, workspace, server_name, pinned, entry)
-    cli_ready = argv is not None and runner.which(argv[0]) is not None
+    argv = _resolve_cli_argv(
+        spec,
+        _cli_argv(spec, effective, workspace, server_name, pinned, entry),
+        runner,
+    )
+    cli_ready = argv is not None
     written = target
     if cli_ready:
         candidate = cli_target(spec, effective, workspace, home) or target
@@ -289,9 +302,11 @@ def remove_entry(
     file when there is one.
     """
     effective = scope_for(spec, scope)
-    argv = _remove_argv(spec, effective, workspace, server_name)
+    argv = _resolve_cli_argv(
+        spec, _remove_argv(spec, effective, workspace, server_name), runner
+    )
 
-    if argv is not None and runner.which(argv[0]) is not None:
+    if argv is not None:
         if dry_run:
             return EntryOutcome(
                 VIA_CLI, effective, detail="Would run: " + " ".join(argv)
@@ -349,8 +364,10 @@ def remove_everywhere(
     """
     effective = scope_for(spec, scope)
     outcomes: list[EntryOutcome] = []
-    argv = _remove_argv(spec, effective, workspace, server_name)
-    if argv is not None and runner.which(argv[0]) is not None:
+    argv = _resolve_cli_argv(
+        spec, _remove_argv(spec, effective, workspace, server_name), runner
+    )
+    if argv is not None:
         if dry_run:
             outcomes.append(
                 EntryOutcome(VIA_CLI, effective, detail="Would run: " + " ".join(argv))
@@ -446,7 +463,9 @@ def verify(
     if not argv:
         return "the entry has no launch command"
     pinned = pinned_workspace(argv)
-    if scope == Scope.PROJECT and pinned is None:
+    if scope == Scope.PROJECT and (
+        pinned is None or not _same_workspace(pinned, workspace)
+    ):
         return f"the entry is not pinned to {workspace}"
     if scope != Scope.PROJECT and pinned is not None:
         return f"the global entry is pinned to {pinned}"
@@ -535,6 +554,27 @@ def _spawnable(argv: list[str]) -> list[str]:
     Kept as a module-local name because tests patch and assert on it here.
     """
     return spawnable(argv)
+
+
+def _resolve_cli_argv(
+    spec: HarnessSpec, argv: list[str] | None, runner: Runner
+) -> list[str] | None:
+    """Walk argv0 then `spec.cli_binaries` for a binary on PATH (F-28).
+
+    The plugin's hardcoded argv0 wins when present; otherwise the declared
+    CLI_BINARIES order is tried (e.g. `opencode` -> `opencode-cli`,
+    `cmdc` -> `command-code`), and the chosen name becomes the new argv0.
+    """
+    if argv is None:
+        return None
+    seen: set[str] = set()
+    for candidate in (argv[0], *spec.cli_binaries):
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        if runner.which(candidate) is not None:
+            return [candidate, *argv[1:]]
+    return None
 
 
 def _cli_argv(
