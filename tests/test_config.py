@@ -5,7 +5,9 @@ from pathlib import Path
 import pytest
 
 from simple_code_indexer.config import (
+    ManagedService,
     derive_collection_name,
+    embedding_fingerprint,
     faiss_index_path,
     ipv4_loopback,
     load_settings,
@@ -368,17 +370,46 @@ def test_embed_dim_env_is_encoded_in_the_name(monkeypatch) -> None:
 def test_collection_name_matches_the_spec_algorithm(tmp_path: Path) -> None:
     workspace = tmp_path / "My App (v2)"
     workspace.mkdir()
-    # Plan §2 written longhand: lowercase, forward slashes, sha256, first 8 hex.
-    normalized = str(workspace).lower().replace("\\", "/")
-    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:8]
+    # Plan §2 written longhand: lowercase, forward slashes, sha256, first 16 hex.
+    # tmp_path is already lowercase on this host; normalize via the SUT's rule.
+    normalized = normalize_workspace_path(workspace)
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
     name = derive_collection_name(workspace, 2560)
     assert name == f"code_index_my-app-v2_{digest}_2560"
     assert derive_collection_name(workspace, 2560) == name  # stable
 
 
-def test_case_and_separator_do_not_change_the_normalized_path() -> None:
-    assert normalize_workspace_path(Path("D:\\Projects\\App")) == (
-        normalize_workspace_path(Path("d:/projects/app"))
+def test_case_folding_follows_the_filesystem_not_the_platform(tmp_path: Path) -> None:
+    """ISS-012: a case-sensitive volume keeps `/srv/App` and `/srv/app` apart."""
+    (tmp_path / "App").mkdir()
+    (tmp_path / "CaseProbe").mkdir()
+    insensitive = (tmp_path / "caseprobe").exists()
+
+    upper = normalize_workspace_path(tmp_path / "App")
+    lower = normalize_workspace_path(tmp_path / "app")
+
+    assert (upper == lower) is insensitive
+
+
+def test_managed_service_names_cannot_start_with_a_dash() -> None:
+    """T-4: docker argv injection via a hand-edited config name is rejected."""
+    ManagedService(container="simple-ci-embed_1")  # sane names pass
+    with pytest.raises(ConfigError):
+        ManagedService(container="--privileged")
+    with pytest.raises(ConfigError):
+        ManagedService(container="ok", compose_service="-rf")
+
+
+def test_fingerprint_includes_the_model() -> None:
+    """F-10: equal-dim model switches must change the store identity."""
+    assert embedding_fingerprint("doc", "model-a") == embedding_fingerprint(
+        "doc", "model-a"
+    )
+    assert embedding_fingerprint("doc", "model-a") != embedding_fingerprint(
+        "doc", "model-b"
+    )
+    assert embedding_fingerprint("doc-a", "model") != embedding_fingerprint(
+        "doc-b", "model"
     )
 
 
@@ -422,6 +453,92 @@ def _config(tmp_path: Path, monkeypatch, text: str) -> None:
     path.write_text(text, encoding="utf-8")
     monkeypatch.setenv("SIMPLE_CI_CONFIG", str(path))
     monkeypatch.setenv("SIMPLE_CI_WORKSPACE_ROOT", str(tmp_path))
+
+
+def test_invalid_file_value_is_masked_by_a_valid_env_override(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """F-11: env wins without evaluating the (invalid) file getter."""
+    _config(tmp_path, monkeypatch, 'embedding:\n  dim: "768"\n')
+    monkeypatch.setenv("SIMPLE_CI_EMBED_DIM", "768")
+    assert load_settings().embed_dim == 768
+
+
+def test_range_and_finiteness_validation(tmp_path: Path, monkeypatch) -> None:
+    _config(tmp_path, monkeypatch, "embedding:\n  dim: 8\n")
+    monkeypatch.setenv("SIMPLE_CI_EMBED_DIM", "0")
+    with pytest.raises(ConfigError, match="embed_dim"):
+        load_settings()
+
+    _config(tmp_path, monkeypatch, "sweep_seconds: .nan\n")
+    monkeypatch.delenv("SIMPLE_CI_EMBED_DIM", raising=False)
+    with pytest.raises(ConfigError, match="sweep_seconds"):
+        load_settings()
+
+    _config(tmp_path, monkeypatch, "log:\n  max_bytes: 0\n")
+    with pytest.raises(ConfigError, match="log_max_bytes"):
+        load_settings()
+
+
+def test_prompt_templates_must_use_the_mandatory_placeholder(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _config(tmp_path, monkeypatch, 'embedding:\n  query_prefix: "Be brief."\n')
+    with pytest.raises(ConfigError, match=r"\{query\}"):
+        load_settings()
+
+    _config(
+        tmp_path,
+        monkeypatch,
+        'embedding:\n  document_prefix: "{content.__class__}"\n',
+    )
+    with pytest.raises(ConfigError, match="bare placeholders"):
+        load_settings()
+
+
+def test_unknown_config_keys_warn(tmp_path: Path, monkeypatch, caplog) -> None:
+    _config(
+        tmp_path,
+        monkeypatch,
+        "embedding:\n  dim: 8\n  bease_url: http://x:1\nbogus_top: 1\n",
+    )
+    with caplog.at_level("WARNING", logger="simple_code_indexer.config"):
+        load_settings()
+    assert "bease_url" in caplog.text
+    assert "bogus_top" in caplog.text
+
+
+def test_empty_env_falls_back_to_the_file(tmp_path: Path, monkeypatch) -> None:
+    """F-26: set-but-empty ordinary env knobs count as unset."""
+    _config(tmp_path, monkeypatch, "embedding:\n  model: file-model\n")
+    monkeypatch.setenv("SIMPLE_CI_EMBED_MODEL", "")
+    assert load_settings().embed_model == "file-model"
+
+
+def test_ipv4_loopback_preserves_userinfo() -> None:
+    assert (
+        ipv4_loopback("http://user:pass@localhost:8080/v1")
+        == "http://user:pass@127.0.0.1:8080/v1"
+    )
+
+
+def test_invalid_url_port_is_a_config_error(tmp_path: Path, monkeypatch) -> None:
+    _config(tmp_path, monkeypatch, "embedding:\n  base_url: http://localhost:nope\n")
+    with pytest.raises(ConfigError, match="base_url"):
+        load_settings()
+
+
+def test_index_db_env_expands_user_and_resolves_against_workspace(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _config(tmp_path, monkeypatch, "")
+    monkeypatch.setenv("SIMPLE_CI_INDEX_DB", "~/idx/index.db")
+    settings = load_settings()
+    assert "~" not in str(settings.index_db_path)
+    assert settings.index_db_path == (Path.home() / "idx" / "index.db").resolve()
+
+    monkeypatch.setenv("SIMPLE_CI_INDEX_DB", "rel/idx.db")
+    assert load_settings().index_db_path == (tmp_path / "rel" / "idx.db").resolve()
 
 
 def test_a_qdrant_section_does_not_select_the_backend(

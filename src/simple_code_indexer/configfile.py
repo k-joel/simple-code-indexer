@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Iterable
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -60,24 +60,30 @@ def find_config_file(workspace_root: Path, home: Path | None = None) -> Path | N
     return paths[-1] if paths else None
 
 
-def load_layered_config(paths: Iterable[Path]) -> dict[str, Any]:
-    """Deep-merge config files in order: later mappings override earlier keys."""
-    merged: dict[str, Any] = {}
-    for path in paths:
-        merged = _deep_merge(merged, load_config(path))
-    return merged
+class _DuplicateWarningLoader(yaml.SafeLoader):
+    """SafeLoader that warns on duplicate mapping keys (last value wins)."""
 
 
-def _deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
-    """Mappings merge recursively; scalars, lists and explicit nulls replace."""
-    merged = dict(base)
-    for key, value in overlay.items():
-        current = merged.get(key)
-        if isinstance(current, dict) and isinstance(value, dict):
-            merged[key] = _deep_merge(current, value)
-        else:
-            merged[key] = value
-    return merged
+def _construct_mapping_warn_duplicates(
+    loader: _DuplicateWarningLoader, node: Any, deep: bool = False
+) -> Any:
+    seen: set[Any] = set()
+    for key_node, _value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        try:
+            duplicate = key in seen
+            seen.add(key)
+        except TypeError:  # unhashable keys pass through to the constructor
+            duplicate = False
+        if duplicate:
+            logger.warning("config: duplicate key %r; the last value wins", key)
+    return yaml.constructor.SafeConstructor.construct_mapping(loader, node, deep=deep)
+
+
+_DuplicateWarningLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_mapping_warn_duplicates,
+)
 
 
 def load_config(path: Path) -> dict[str, Any]:
@@ -87,7 +93,7 @@ def load_config(path: Path) -> dict[str, Any]:
     except OSError as exc:
         raise ConfigError(f"cannot read config {path}: {exc}") from exc
     try:
-        raw = yaml.safe_load(text)
+        raw = yaml.load(text, Loader=_DuplicateWarningLoader)
     except yaml.YAMLError as exc:
         raise ConfigError(f"invalid YAML in {path}: {exc}") from exc
     if raw is None:
@@ -108,14 +114,27 @@ def load_config(path: Path) -> dict[str, Any]:
 
 
 def write_config(data: dict[str, Any], path: Path) -> None:
-    """Atomically write a YAML config (0600 on POSIX: it may hold an API key)."""
+    """Atomically write a YAML config (0600 on POSIX: it may hold an API key).
+
+    F-20: the temp file is created unique-named via mkstemp and chmodded
+    0600 *before* any secret bytes are written — no predictable `.tmp`
+    path and no world-readable window between replace and chmod.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     text = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(text, encoding="utf-8", newline="\n")
-    os.replace(temporary, path)
-    if os.name == "posix":
-        path.chmod(0o600)
+    fd, temporary_name = tempfile.mkstemp(
+        dir=path.parent, prefix=path.name + ".", suffix=".tmp"
+    )
+    temporary = Path(temporary_name)
+    try:
+        if os.name == "posix":
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def get_mapping(raw: dict[str, Any], key: str) -> dict[str, Any]:

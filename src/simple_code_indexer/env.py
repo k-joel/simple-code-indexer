@@ -37,3 +37,14 @@ def get(plain: str) -> str | None:
     is applied here, and already-prefixed names pass through unchanged.
     """
     return os.environ.get(name(plain))
+
+
+def get_nonempty(plain: str) -> str | None:
+    """Like `get`, but a set-but-empty value counts as unset (F-26).
+
+    Ordinary knobs use this so `SIMPLE_CI_X=""` cannot shadow the config
+    file with an empty string. The two prompt knobs deliberately stay on
+    raw `get`, where empty means "disable the prompt".
+    """
+    value = get(plain)
+    return value if value else None

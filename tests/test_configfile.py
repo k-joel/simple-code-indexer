@@ -47,45 +47,23 @@ def test_config_paths_never_returns_a_local_file(tmp_path: Path, monkeypatch) ->
     assert configfile.config_paths(workspace, home=home) == ()
 
 
-def test_layered_config_deep_merges_and_local_wins(tmp_path: Path) -> None:
-    global_path = tmp_path / "global.yaml"
-    local_path = tmp_path / "local.yaml"
-    configfile.write_config(
-        {
-            "embedding": {
-                "base_url": "http://global:8080",
-                "model": "embeddinggemma-2",
-                "dim": 768,
-                "service": {"container": "simple-ci-embed"},
-            },
-            "vector_store": "qdrant",
-            "sweep_seconds": 10,
-        },
-        global_path,
-    )
-    configfile.write_config(
-        {"embedding": {"dim": 1024}, "vector_store": "faiss"}, local_path
-    )
+def test_write_config_leaves_no_temp_file(tmp_path: Path) -> None:
+    """F-20: unique mkstemp temp is replaced, never left beside the config."""
+    path = tmp_path / "config.yaml"
+    configfile.write_config({"embedding": {"api_key": "secret"}}, path)
 
-    merged = configfile.load_layered_config((global_path, local_path))
-
-    assert merged["embedding"]["base_url"] == "http://global:8080"
-    assert merged["embedding"]["model"] == "embeddinggemma-2"
-    assert merged["embedding"]["dim"] == 1024
-    assert merged["embedding"]["service"] == {"container": "simple-ci-embed"}
-    assert merged["vector_store"] == "faiss"
-    assert merged["sweep_seconds"] == 10
+    assert path.read_text(encoding="utf-8").count("secret") == 1
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert list(tmp_path.glob("config.yaml.*")) == []
 
 
-def test_local_null_clears_a_global_value(tmp_path: Path) -> None:
-    global_path = tmp_path / "global.yaml"
-    local_path = tmp_path / "local.yaml"
-    configfile.write_config({"embedding": {"api_key": "secret"}}, global_path)
-    configfile.write_config({"embedding": {"api_key": None}}, local_path)
+def test_unhashable_yaml_key_raises_config_error(tmp_path: Path) -> None:
+    """ISS-002: a list key is a ConfigError, never a raw TypeError."""
+    path = tmp_path / "config.yaml"
+    path.write_text("[a, b]: 1\n", encoding="utf-8")
 
-    merged = configfile.load_layered_config((global_path, local_path))
-
-    assert merged["embedding"]["api_key"] is None
+    with pytest.raises(ConfigError):
+        configfile.load_config(path)
 
 
 def test_model_defaults_supply_code_prompts(tmp_path: Path, monkeypatch) -> None:

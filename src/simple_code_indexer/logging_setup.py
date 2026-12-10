@@ -50,6 +50,68 @@ def active_log_file() -> Path | None:
     return _ACTIVE
 
 
+class _CollectHandler(logging.Handler):
+    """Remembers records so they can be replayed into a later file handler."""
+
+    def __init__(self, sink: list[logging.LogRecord]) -> None:
+        super().__init__(level=logging.WARNING)
+        self._sink = sink
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self._sink.append(record)
+
+
+class WarningBuffer:
+    """Warnings captured before the workspace log file exists (ISS-010).
+
+    `load_settings` warns about unknown/duplicate config keys and runs before
+    `configure_file`, so without this a misspelled key is reported on stderr
+    only — never in the log file a user is asked to send.
+    `capture_early_warnings()` installs one; `configure_file` drains it into the
+    handler it just created (respecting that handler's level and filters).
+    """
+
+    def __init__(self) -> None:
+        self._records: list[logging.LogRecord] = []
+        self._handler = _CollectHandler(self._records)
+
+    def install(self) -> WarningBuffer:
+        logging.getLogger().addHandler(self._handler)
+        return self
+
+    def drain_into(self, handler: logging.Handler | None) -> None:
+        """Detach the collector and write what it captured to `handler`."""
+        logging.getLogger().removeHandler(self._handler)
+        if handler is None:
+            self._records.clear()
+            return
+        for record in self._records:
+            if record.levelno >= handler.level:
+                handler.handle(record)
+        self._records.clear()
+
+
+_PENDING_WARNINGS: WarningBuffer | None = None
+
+
+def capture_early_warnings() -> None:
+    """Buffer warnings until the first `configure_file` attaches a file handler.
+
+    Idempotent: the entry points call it before `load_settings`, and every
+    later call is a no-op until the buffer is drained.
+    """
+    global _PENDING_WARNINGS
+    if _PENDING_WARNINGS is None:
+        _PENDING_WARNINGS = WarningBuffer().install()
+
+
+def _drain_early_warnings(handler: logging.Handler | None) -> None:
+    global _PENDING_WARNINGS
+    buffer, _PENDING_WARNINGS = _PENDING_WARNINGS, None
+    if buffer is not None:
+        buffer.drain_into(handler)
+
+
 def package_version() -> str:
     try:
         return version("simple-code-indexer")
@@ -93,6 +155,7 @@ def configure_file(settings: Settings, *, filename: str = LOG_FILENAME) -> Path 
     if _FILE_HANDLER is not None and Path(_FILE_HANDLER.baseFilename) == Path(
         os.path.abspath(path)
     ):
+        _drain_early_warnings(_FILE_HANDLER)
         return _ACTIVE
     detach_file()
     try:
@@ -104,6 +167,7 @@ def configure_file(settings: Settings, *, filename: str = LOG_FILENAME) -> Path 
             encoding="utf-8",
         )
     except OSError:
+        _drain_early_warnings(None)
         logging.getLogger(PACKAGE).warning(
             "cannot open the log file %s; logging to stderr only",
             path,
@@ -117,6 +181,8 @@ def configure_file(settings: Settings, *, filename: str = LOG_FILENAME) -> Path 
     configure_console()
     _FILE_HANDLER = handler
     _ACTIVE = path
+    # ISS-010: replay config warnings emitted before this file existed.
+    _drain_early_warnings(handler)
     return path
 
 

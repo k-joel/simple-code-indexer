@@ -5,45 +5,29 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Iterator
-from dataclasses import replace
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 import pytest
 
+from conftest import make_settings
 from simple_code_indexer import db, embed, indexer, logging_setup, server
-from simple_code_indexer.config import IGNORE_DIRS, Settings
+from simple_code_indexer.config import Settings
 from simple_code_indexer.errors import EmbedError
-from simple_code_indexer.registry import get_registry
 
 
 @pytest.fixture(autouse=True)
 def _detach() -> Iterator[None]:
     """Never leave a handler on a deleted tmp file (Windows cleanup fails)."""
     logging_setup.detach_file()
+    logging_setup._drain_early_warnings(None)
     yield
     logging_setup.detach_file()
+    logging_setup._drain_early_warnings(None)
 
 
 def _settings(workspace: Path, **overrides: object) -> Settings:
-    registry = get_registry()
-    base = Settings(
-        workspace_root=workspace,
-        index_db_path=workspace / ".simple-ci" / "index.db",
-        qdrant_url="http://localhost:6333",
-        qdrant_collection="code_index_test",
-        embed_base_url="http://localhost:1",
-        embed_model="test-model",
-        embed_dim=8,
-        embed_timeout_s=15.0,
-        sweep_seconds=45.0,
-        debounce_ms=400,
-        allowed_exts=registry.extension_allowlist(),
-        allowed_filenames=registry.filename_allowlist(),
-        ignore_dirs=IGNORE_DIRS,
-        vector_store="faiss",
-    )
-    return replace(base, **overrides) if overrides else base
+    return make_settings(workspace, vector_store="faiss", **overrides)
 
 
 def _read(path: Path) -> str:
@@ -56,6 +40,31 @@ def test_log_file_is_created_next_to_the_index(tmp_path: Path) -> None:
     assert path is not None
     assert path.is_file()
     assert logging_setup.active_log_file() == path
+
+
+def test_warnings_emitted_before_the_file_are_replayed_into_it(
+    tmp_path: Path,
+) -> None:
+    """ISS-010: config warnings fire before configure_file; keep them in the log."""
+    logging_setup.capture_early_warnings()
+    logging.getLogger("simple_code_indexer.config").warning(
+        "config: unknown top-level key(s) bogus ignored"
+    )
+
+    path = logging_setup.configure_file(_settings(tmp_path))
+
+    assert path is not None
+    assert "unknown top-level key(s) bogus" in _read(path)
+
+
+def test_early_warnings_respect_the_configured_file_level(tmp_path: Path) -> None:
+    logging_setup.capture_early_warnings()
+    logging.getLogger("simple_code_indexer.config").warning("suppressed below error")
+
+    path = logging_setup.configure_file(_settings(tmp_path, log_level="error"))
+
+    assert path is not None
+    assert "suppressed below error" not in _read(path)
 
 
 def test_package_records_land_and_other_libraries_only_warn(tmp_path: Path) -> None:
