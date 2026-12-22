@@ -105,6 +105,16 @@ jobs:
         # --no-sources: build exactly what PyPI would receive.
         run: uv build --no-sources
 
+      - name: Sdist uses pax tar headers
+        run: |
+          python3 - <<'PY'
+          import glob, gzip
+          with gzip.open(glob.glob("dist/*.tar.gz")[0], "rb") as f:
+              magic = f.read(512)[257:265]
+          assert magic == b"ustar\x0000", f"unexpected sdist tar header {magic!r}"
+          print("sdist tar headers: pax/ustar")
+          PY
+
       - name: Wheel ships its runtime data
         run: |
           uv run --isolated --no-project --with ./dist/*.whl python - <<'PY'

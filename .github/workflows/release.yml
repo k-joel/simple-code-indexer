@@ -33,6 +33,16 @@ jobs:
       - name: Build
         run: uv build --no-sources
 
+      - name: Sdist uses pax tar headers
+        run: |
+          python3 - <<'PY'
+          import glob, gzip
+          with gzip.open(glob.glob("dist/*.tar.gz")[0], "rb") as f:
+              magic = f.read(512)[257:265]
+          assert magic == b"ustar\x0000", f"unexpected sdist tar header {magic!r}"
+          print("sdist tar headers: pax/ustar")
+          PY
+
       - name: Smoke test the wheel and the sdist
         run: |
           uv run --isolated --no-project --with ./dist/*.whl simple-code-indexer version

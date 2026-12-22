@@ -484,6 +484,7 @@ Publishes the release to PyPI; it does not cover yanking a bad release (see Trou
 - **`tag ... does not match pyproject version`**: `pyproject.toml` is the source of truth. Tag from `tools/release.py`, never by hand.
 - **`<version> is already on PyPI`**: some files uploaded before the failure. Yank the release on PyPI and publish the next patch; do not reuse the version.
 - **A bad release shipped**: use PyPI's *Yank* (it hides the version without freeing it), fix, then `--bump patch`.
+- **PyPI warns `archive contains GNU-style tar headers` for the sdist**: the sdist was built with `uv_build` < 0.13. Fix: raise the `uv_build` bound in `pyproject.toml` to `>=0.14.0,<0.15.0` (pax headers landed in 0.13). Already-uploaded files need no action; the next release uses the new backend.
 - **`uvx simple-code-indexer version` prints the previous version after publishing**: uvx reuses its cached tool environment for the bare name. Fix: `uvx simple-code-indexer@latest version`, or check `info.version` in `https://pypi.org/pypi/simple-code-indexer/json`.
 
 ## RUN-010 (2026-11-21) (OPERATOR): Install the editable development environment
