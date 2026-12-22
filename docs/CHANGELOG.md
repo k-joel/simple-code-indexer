@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-22
+
 ### Changed
 
 - Switching the embedding model, even at the same dimension or with a pinned `qdrant.collection`, now invalidates and re-embeds the workspace instead of mixing vectors from two models. Existing indexes re-embed once on upgrade.
