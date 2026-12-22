@@ -440,7 +440,7 @@ Exercises the exact publish path without touching PyPI. Requires the `testpypi` 
 
 Publishes the release to PyPI; it does not cover yanking a bad release (see Troubleshooting). Rollback: none; state change is irreversible — a published version can never be re-uploaded. Requires the `pypi` environment with required reviewers, a green CI run on `main`, and a pending Trusted Publisher on PyPI.
 
-1. Confirm CI is green on `main`, then cut the release. This bumps `pyproject.toml` + `uv.lock`, moves the CHANGELOG section, commits, tags `v<version>`, and pushes:
+1. Confirm CI is green on `main`. Update the `[unreleased]` compare link in `docs/CHANGELOG.md` to point at the previous release and add a `[<version>]` link for the new one, commit and push it (the release script only inserts the dated heading). Then cut the release. This bumps `pyproject.toml` + `uv.lock`, moves the CHANGELOG section, commits, tags `v<version>`, and pushes:
 
    ```
    uv run python tools/release.py --bump patch
@@ -484,6 +484,7 @@ Publishes the release to PyPI; it does not cover yanking a bad release (see Trou
 - **`tag ... does not match pyproject version`**: `pyproject.toml` is the source of truth. Tag from `tools/release.py`, never by hand.
 - **`<version> is already on PyPI`**: some files uploaded before the failure. Yank the release on PyPI and publish the next patch; do not reuse the version.
 - **A bad release shipped**: use PyPI's *Yank* (it hides the version without freeing it), fix, then `--bump patch`.
+- **`uvx simple-code-indexer version` prints the previous version after publishing**: uvx reuses its cached tool environment for the bare name. Fix: `uvx simple-code-indexer@latest version`, or check `info.version` in `https://pypi.org/pypi/simple-code-indexer/json`.
 
 ## RUN-010 (2026-11-21) (OPERATOR): Install the editable development environment
 
