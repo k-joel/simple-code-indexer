@@ -689,11 +689,12 @@ same vectors and report the same cosine score.
 
 - URL: `qdrant.url` / `QDRANT_URL`, default `http://localhost:6333`.
 - Collection: `qdrant.collection` / `QDRANT_COLLECTION`, otherwise derived as
-  `code_index_{slug}_{sha256(normalized_path)[:8]}_{embed_dim}` with
+  `code_index_{slug}_{sha256(normalized_path)[:16]}_{embed_dim}` with
   `_{embed_fingerprint}` appended when the fingerprint is non-empty. `slug` is
   the folder name lowercased, non-alphanumerics replaced by `-`, capped at 32
-  characters, or `root` when empty. The path input is resolved, lowercased, and
-  forward-slashed.
+  characters, or `root` when empty. The path input is resolved and
+  forward-slashed, case-folded only where the filesystem measures
+  case-insensitive (ADR-033).
 - Distance `Cosine`; one unnamed vector of size `embed_dim`.
 - Point id: `uuid5(fixed_namespace, f"{path}:{chunk_index}")`, stable across
   re-index and processes.
@@ -1191,8 +1192,12 @@ open handle, so a killed writer never leaves a stale lock — only the file.
 - Selects the role from `settings.mode`: embedded starts `WriterRuntime` and logs
   to `embed.log`; sidecar starts `ReaderSession` and logs to `reader.log`.
 - Builds the MCP server with the installed SDK's constructor handlers
-  (`on_list_tools`, `on_call_tool`) — the older decorator API no longer exists in
+  (`on_list_tools`, `on_call_tool`) - the older decorator API no longer exists in
   the SDK version in use.
+- The mcp SDK 2.x server is dual-era: the first request decides the connection's
+  protocol (`initialize` opens the legacy handshake; a request carrying the
+  2026-07-28 per-request `_meta` envelope opens the modern era, which then
+  rejects `initialize`).
 - Emits exactly three tools with short descriptions and no `outputSchema`; the
   initialize result advertises no `capabilities.tasks`, and tools carry no
   `execution.taskSupport`.
@@ -1291,15 +1296,17 @@ round-trip, because the parser cannot write. Bad plugins are skipped.
 A plugin whose client ships a non-interactive `mcp add` also declares `CLI_BINARIES` plus
 `cli_add(scope, workspace, name, command, entry)` / `cli_remove(scope, workspace, name)`, each
 returning an argv or `None` when the client cannot express that scope. A client whose CLI writes
-somewhere else adds `cli_target(scope)` and `cli_root_key` — Cursor's `--add-mcp` edits
+somewhere else adds `cli_target(scope)` and `cli_root_key` - Cursor's `--add-mcp` edits
 `%APPDATA%/Cursor/User/settings.json` under `mcp.servers`, so that file is a CLI target and never a
 merge target. All per-client knowledge lives there; `setup_wizard/entries.py` owns the ladder and
 never inspects a harness name: client CLI first (at the path `shutil.which` resolved, with
-`.cmd`/`.bat` shims routed through `cmd /c` on Windows), the wizard's config merge second, and — for
-a client with no project config (Goose, Claude Desktop) — its global entry plus a warning. `ENABLED`
+`.cmd`/`.bat` shims routed through `cmd /c` on Windows), the wizard's config merge second, and - for
+a client with no project config (Goose, Claude Desktop) - its global entry plus a warning. `ENABLED`
 is for TOML clients only, because the marker-block writer bypasses `entry()`; a JSON plugin puts
 `enabled: true` in its own entry, and only where the client documents the key (Codex, Pi, Goose,
-MiMo, Command Code, Kilo). Zed declares no
+MiMo, Command Code, Kilo). OpenCode is the exception: `opencode mcp add` has no flag for the
+`protocol: legacy` pin its entry requires (ADR-036), so its plugin declares `cli_remove` only and
+the wizard merges `opencode.json(c)`. Zed declares no
 `BINARIES`/`CLI_BINARIES` at all: `zed` on `PATH` is commonly authzed's SpiceDB CLI, so detection
 uses the config directory. `entries.launch_argv(spec, command, scope, workspace)` is the one place
 an entry's argv is composed: the project pin for project scope plus the harness marker for a

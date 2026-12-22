@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- OpenCode harness entries now pin `protocol: legacy` and are always written by merging
+  `opencode.json(c)`, avoiding OpenCode 2.4+'s `server/discover` timeout race against the server's
+  2026-07-28 protocol (ADR-036; upstream anomalyco/opencode#66577).
 - Switching embedding models with a **pinned** `qdrant.collection` now invalidates and re-embeds
   instead of leaving old-model points in the collection (the vector fingerprint is part of the
   Qdrant binding).

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -274,23 +275,21 @@ def test_verify_requires_the_pin_to_equal_the_requested_workspace(
 
 
 def test_cli_binaries_fallback_picks_the_declared_alternate(tmp_path: Path) -> None:
-    """F-28: `opencode` missing but `opencode-cli` present => CLI route runs it."""
+    """F-28: a missing argv[0] falls back to the plugin's declared CLI_BINARIES."""
     workspace = tmp_path / "project"
     workspace.mkdir()
     home = tmp_path / "home"
     home.mkdir()
     _said, say = _messages()
     command = _command(tmp_path)
-    target = home / ".config" / "opencode" / "opencode.json"
-    runner = _runner(on_path={"opencode-cli": "/bin/opencode-cli"})
-    runner.writes[target] = {
-        "mcp.servers": {
-            SERVER: {"type": "local", "command": command, "codemode": False}
-        }
-    }
+    alternate = "cmdc" if sys.platform == "win32" else "cmd"
+    spec = _spec("commandcode")
+    target = home / ".commandcode" / "mcp.json"
+    runner = _runner(on_path={alternate: f"/bin/{alternate}"})
+    runner.writes[target] = {"mcpServers": {SERVER: spec.entry(command, {})}}
 
     outcome = entries.install_entry(
-        _spec("opencode"),
+        spec,
         scope=Scope.GLOBAL,
         workspace=workspace,
         home=home,
@@ -303,7 +302,40 @@ def test_cli_binaries_fallback_picks_the_declared_alternate(tmp_path: Path) -> N
     )
 
     assert outcome.kind == entries.VIA_CLI
-    assert runner.calls[0][0] == "/bin/opencode-cli"
+    assert runner.calls[0][0] == f"/bin/{alternate}"
+
+
+def test_opencode_merges_the_protocol_pin_even_when_its_cli_is_on_path(
+    tmp_path: Path,
+) -> None:
+    """`opencode mcp add` cannot set `protocol`, so the plugin skips it."""
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    _said, say = _messages()
+    command = _command(tmp_path)
+    target = workspace / "opencode.json"
+    runner = _runner(on_path={"opencode": "/usr/bin/opencode"})
+
+    outcome = entries.install_entry(
+        _spec("opencode"),
+        scope=Scope.PROJECT,
+        workspace=workspace,
+        home=home,
+        server_name=SERVER,
+        command=command,
+        env={},
+        runner=runner,
+        dry_run=False,
+        say=say,
+    )
+
+    assert outcome.kind == entries.VIA_CONFIG
+    assert runner.calls == []
+    entry = json.loads(target.read_text(encoding="utf-8"))["mcp"]["servers"][SERVER]
+    assert entry["protocol"] == "legacy"
+    assert entry["command"][-2:] == ["--workspace", str(workspace)]
 
 
 def test_fresh_cursor_install_takes_the_cli_route(tmp_path: Path) -> None:

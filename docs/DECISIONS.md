@@ -162,6 +162,7 @@ EXAMPLE LAYOUT (4-SPACE INDENTED)
 | [033](#adr-033-2026-12-10-the-vector-identity-includes-the-embedding-model) | The vector identity includes the embedding model |
 | [034](#adr-034-2026-12-10-one-workspace-per-process) | One workspace per process |
 | [035](#adr-035-2026-12-10-remote-bootstrap-scripts-are-version-pinned-or-accepted-risk) | Remote bootstrap scripts are version-pinned or accepted risk |
+| [036](#adr-036-2026-12-22-opencode-entries-pin-protocol-legacy-and-skip-its-mcp-add-cli) | OpenCode entries pin `protocol: legacy` and skip its `mcp add` CLI |
 
 ---
 
@@ -1139,3 +1140,36 @@ to a new script; bumping the pin is a one-line diff next to the lockfile's versi
 
 **Bad**: A pinned bootstrap ages (0.12.23 until someone bumps it), and the Docker script remains
 unpinned accepted risk. Both are recorded here so the exposure is a decision, not an oversight.
+
+## ADR-036 (2026-12-22): OpenCode entries pin `protocol: legacy` and skip its `mcp add` CLI
+
+### Context
+
+OpenCode 2.4+ defaults an unset `protocol` to `auto`: it probes `server/discover` with a hard-coded
+5 s timeout, then falls back to `initialize` on the same stdio connection when the probe is missed.
+The mcp SDK 2.x server is dual-era and locks a connection to 2026-07-28 as soon as it reads the
+probe envelope, so the fallback `initialize` is rejected with "connection is serving the 2026-07-28
+protocol; the initialize handshake is not accepted". Startup over 5 s (cold imports, several
+servers starting together) makes the failure intermittent (anomalyco/opencode#66577, still open in
+2.6.6). `opencode mcp add` exposes no `protocol` flag.
+
+### Decision
+
+`harnesses/opencode.py:entry` emits `"protocol": "legacy"`, so OpenCode sends `initialize` directly
+and never runs the probe race; our dual-era server accepts that handshake first. Because the CLI
+cannot write the key, the plugin declares `cli_remove` only (not `cli_add`) and the wizard always
+merges `opencode.json(c)`.
+
+### Consequences
+
+**Good**: OpenCode connects deterministically regardless of server startup time, and legacy mode
+keeps the server-initiated `roots/list` workspace probe available. The config merge carries the pin
+even when `opencode` is on `PATH`.
+
+**Bad**: OpenCode entries diverge from the CLI-first rule (ADR-022) and pin the legacy era, so they
+do not exercise the modern 2026-07-28 path; they would also fail against a modern-only server.
+
+**Mitigations**: `tests/test_harnesses.py` pins the entry shape, and
+`tests/test_entries.py::test_opencode_merges_the_protocol_pin_even_when_its_cli_is_on_path` guards
+the CLI bypass. Drop the pin and restore `cli_add` once OpenCode respawns a fresh connection for
+legacy fallback.

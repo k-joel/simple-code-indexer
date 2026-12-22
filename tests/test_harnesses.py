@@ -251,8 +251,10 @@ def test_opencode_entry_shape() -> None:
     assert entry["command"] == COMMAND
     assert entry["environment"] == {"K": "V"}
     assert entry["codemode"] is False
+    assert entry["protocol"] == "legacy"
     assert "cwd" not in entry
     assert "enabled" not in entry
+    assert spec.cli_add is None
 
 
 def test_mimo_global_paths_cover_xdg_and_appdata(tmp_path: Path) -> None:
@@ -530,10 +532,9 @@ def test_cli_adapters_build_the_documented_argv(tmp_path: Path) -> None:
             ["gemini", "mcp", "add", "--scope", "user", NAME, *command],
             ["gemini", "mcp", "add", "--scope", "project", NAME, *pinned],
         ),
-        "opencode": (
-            ["opencode", "mcp", "add", "--global", NAME, "--", *command],
-            ["opencode", "mcp", "add", NAME, "--", *pinned],
-        ),
+        # OpenCode's CLI cannot set the required protocol pin, so the plugin
+        # writes the entry through the config merge instead.
+        "opencode": (None, None),
         "pi": (
             ["pi", "mcp", "add", "--exposure", "direct", NAME, "--", *command],
             ["pi", "mcp", "add", "-l", "--exposure", "direct", NAME, "--", *pinned],

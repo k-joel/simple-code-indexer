@@ -710,7 +710,7 @@ line; global entries and settings are unaffected.
    Test-Path "$env:USERPROFILE\.config\opencode\opencode.json"
    ```
 
-   Expected: `args` ends with `--workspace <abs workspace>`; the second command is `False`. A global
+   Expected: `"command"` ends with `--workspace <abs workspace>`, `"protocol": "legacy"` is present, and the second command is `False`. A global
    entry would instead have no `--workspace` and would live in the home profile. Entries must carry
    **no** `env`/`environment`/`envs` block — a marker is an argument now (ADR-024). Only a
    resolver-owning client (Command Code) carries `--harness <name>`; the others have no resolver.

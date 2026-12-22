@@ -3,6 +3,13 @@
 `opencode mcp add` writes the project config by default and `--global` writes
 `~/.config/opencode/opencode.json(c)`. OpenCode has no `enabled` key (it uses
 `disabled`), so the entry must not emit one.
+
+Entries pin `protocol: legacy`: OpenCode 2.4+'s default `protocol: auto` probes
+`server/discover` with a 5 s timeout and falls back to `initialize` on the same
+connection when the probe is missed, which a dual-era server (mcp SDK 2.x) has
+already locked to 2026-07-28, so the handshake is rejected. `opencode mcp add`
+cannot set `protocol`, so `cli_add` is deliberately not declared and the wizard
+merges the config file instead. `cli_remove` still uses the CLI when present.
 """
 
 from __future__ import annotations
@@ -19,7 +26,7 @@ HOME_DIRS = [
     "%LOCALAPPDATA%/opencode",
 ]
 # `opencode-cli.exe` ships inside the desktop bundle and is not on PATH
-# (NOTES.md), so it is only a CLI fallback for `cli_add`, never a probe.
+# (NOTES.md), so it is only a CLI fallback for `cli_remove`, never a probe.
 BINARIES = ["opencode"]
 CLI_BINARIES = ["opencode", "opencode-cli"]
 GLOBAL_CONFIGS = [
@@ -47,32 +54,12 @@ def entry(command: list[str], env: dict[str, str]) -> dict[str, Any]:
         "command": command,
         # A three-tool server is clearer on the native tool list than in Code Mode.
         "codemode": False,
+        # Avoid OpenCode 2.4+'s auto probe racing the server's dual-era router.
+        "protocol": "legacy",
     }
     if env:
         value["environment"] = dict(env)
     return value
-
-
-def cli_add(
-    scope: str,
-    workspace: Path,
-    name: str,
-    command: list[str],
-    entry: dict[str, Any],
-) -> list[str] | None:
-    """`opencode mcp add [--global] <name> -- <command>`.
-
-    Project scope is the CLI's default, so no flag is needed there. `--env` is
-    not passed: entries carry arguments, never environment variables (ADR-024).
-    """
-    del workspace
-    argv = ["opencode", "mcp", "add"]
-    if scope == "global":
-        argv.append("--global")
-    elif scope != "project":
-        return None
-    argv += [name, "--", *command]
-    return argv
 
 
 def cli_remove(scope: str, workspace: Path, name: str) -> list[str] | None:
